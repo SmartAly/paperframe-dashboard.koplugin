@@ -21,6 +21,7 @@ if not ok_json then json = nil end
 http.TIMEOUT = 12
 local InputDialog = require("ui/widget/inputdialog")
 local InfoMessage = require("ui/widget/infomessage")
+local TextViewer = require("ui/widget/textviewer")
 
 local DATA_DIR = DataStorage:getDataDir() .. "/paperframe"
 local IMAGE = DATA_DIR .. "/paper.png"
@@ -227,7 +228,7 @@ function Dashboard:_fetchPaper(silent)
     if self.fetching then return end
     local base = self:_baseUrl()
     if not base then
-        if not silent then self:_toast(_("请先设置 NAS IP 地址")) end
+        if not silent then self:_toast(_("请先设置 NAS 地址（见「使用说明」）")) end
         return
     end
     self.fetching = true
@@ -706,9 +707,42 @@ function Dashboard:_scheduleSubmenu()
     }
 end
 
+function Dashboard:_showGuide()
+    local text = _([[
+纸间画报 · 使用说明
+
+这个插件只负责「去服务端拿画报、显示在屏幕上」，本身不带内容。它必须配一台已经装好纸间服务端的机器（NAS）才能工作——单独装了不会有任何画面。
+
+第一步 · 准备服务端
+在部署了纸间服务端的机器上，用浏览器打开它的管理页。服务端的部署方法见插件仓库 README：
+  github.com/SmartAly/paperframe-dashboard.koplugin
+
+第二步 · 找到地址
+管理页底部有「在画报设备上自动收图 · 接入指南」，展开后有一个二维码和一行地址，例如：
+  http://192.168.1.10
+手机扫码可直接打开管理页；地址就是这台服务端的局域网地址。
+
+第三步 · 回到这里配置
+在本菜单「纸间设置」里：
+  · NAS 地址 —— 填上面那行地址（含 http:// 也可以）
+  · 端口 —— 默认 18188
+  · 出报节奏 / 静默时段 —— 在管理页改会自动同步到这里，这里改也会同步回去
+填好后点「测试连接」，通了就会按出报节奏自动收图。
+
+常见问题
+· 提示连接失败：确认服务端已开机、两端在同一局域网、IP 和端口没写错。
+· 一直没新图：画报是在服务端生成的，先去管理页点「现在出一期」。设备只显示已生成的画报。
+· 设备与服务端时间差太远会影响节奏同步，建议两端都开网络自动对时。
+]])
+    UIManager:show(TextViewer:new{
+        title = _("纸间画报 · 使用说明"),
+        text = text,
+    })
+end
+
 function Dashboard:_testConnection()
     local base = self:_baseUrl()
-    if not base then self:_toast(_("请先设置 NAS IP 地址")); return end
+    if not base then self:_toast(_("请先设置 NAS 地址（见「使用说明」）")); return end
     local md5 = self:_fetchText(base .. "/paper.md5")
     if md5 then
         self:_toast(_("连接成功"))
@@ -755,6 +789,7 @@ function Dashboard:addToMainMenu(menu_items)
             { text = _("测试连接"), callback = function() self:_testConnection() end },
             { text = _("立即刷新画报"), callback = function() self:_fetchPaper() end },
             { text = _("刷新看板"), callback = function() self:_refreshScreensaver() end },
+            { text = _("使用说明"), callback = function() self:_showGuide() end },
         },
     }
 end
