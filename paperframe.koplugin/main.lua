@@ -299,6 +299,12 @@ function Dashboard:_showOverlay(path)
         logger.warn("Dashboard: overlay image failed", tostring(widget))
         return false
     end
+    -- KOReader 屏保是 modal，普通 widget 会被插到 modal 之下；唤醒时重绘的
+    -- 顶部状态栏也会盖到非 modal 遮罩上，露出右上角半条状态栏。
+    -- 遮罩必须是 modal + covers_fullscreen，让它压在所有底层 widget 之上，
+    -- 且 _repaint 跳过其下方一切绘制（桌面、状态栏、旧屏保）。
+    widget.modal = true
+    widget.covers_fullscreen = true
     UIManager:show(widget, "full")
     self.overlay_widget = widget
     return true
