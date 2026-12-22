@@ -654,7 +654,7 @@ function Dashboard:_setInterval()
                 text = _("确定"),
                 is_enter_default = true,
                 callback = function()
-                    local v = tonumber((dialog:getInputText() or ""):gsub("%s+", ""))
+                    local v = tonumber(((dialog:getInputText() or ""):gsub("%s+", "")))
                     if v and v >= 5 and v <= 1440 then
                         G_reader_settings:saveSetting(K_INTERVAL, math.floor(v))
                         self:_bumpVersion()
