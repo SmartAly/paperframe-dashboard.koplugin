@@ -35,7 +35,7 @@ local DEFAULT_PORT = "18188"
 -- 配置项存进 G_reader_settings，跨重启保留
 local K_HOST = "paperframe_host"
 local K_PORT = "paperframe_port"
-local K_TOKEN = "paperframe_token"               -- 设备配对码：填了就走 /d/<token>/ 独立内容，不填走默认画布
+local K_TOKEN = "paperframe_token"               -- 设备配对码：填了就走 /d/<token>/ 独立内容，不填走默认画报
 -- 调度字段与 NAS 端保持同名同义，供双端同步（谁的版本新用谁的）
 local K_MODE = "paperframe_mode"                 -- "interval" | "daily"
 local K_INTERVAL = "paperframe_interval_minutes"
@@ -43,6 +43,7 @@ local K_DAILY_TIMES = "paperframe_daily_times"   -- 逗号分隔的 HH:MM
 local K_QUIET_START = "paperframe_quiet_start"   -- 北京时间分钟数
 local K_QUIET_END = "paperframe_quiet_end"
 local K_VERSION = "paperframe_schedule_version"  -- 毫秒时间戳
+local K_REMOTE_VERSION = "paperframe_remote_schedule_version" -- 最近一次见到的 NAS 版本，保证本地改动始终较新
 local K_LEGACY_WAKE = "paperframe_wake_minutes"  -- 旧字段，仅用于一次性迁移
 
 local Dashboard = WidgetContainer:extend{
@@ -155,8 +156,30 @@ function Dashboard:_applySchedule(s)
     if qs then G_reader_settings:saveSetting(K_QUIET_START, math.max(0, math.min(1439, math.floor(qs)))) end
     if qe then G_reader_settings:saveSetting(K_QUIET_END, math.max(0, math.min(1439, math.floor(qe)))) end
     local ver = tonumber(s.schedule_version)
-    if ver then G_reader_settings:saveSetting(K_VERSION, math.floor(ver)) end
+    if ver then
+        ver = math.floor(ver)
+        G_reader_settings:saveSetting(K_VERSION, ver)
+        G_reader_settings:saveSetting(K_REMOTE_VERSION, ver)
+    end
     G_reader_settings:flush()
+end
+
+-- 调度内容指纹：版本相同但内容不同时也能发现两端不一致
+function Dashboard:_scheduleSignature(s)
+    if type(s) ~= "table" then return "" end
+    local times = s.daily_times
+    if type(times) == "table" then times = table.concat(times, ",") end
+    return tostring(s.schedule_mode or "")
+        .. "|" .. tostring(math.floor(tonumber(s.interval_minutes) or 0))
+        .. "|" .. tostring(times or "")
+        .. "|" .. tostring(math.floor(tonumber(s.quiet_start) or 0))
+        .. "|" .. tostring(math.floor(tonumber(s.quiet_end) or 0))
+end
+
+-- 采纳新节奏后清掉旧 RTC 闹钟并立即重排
+function Dashboard:_rescheduleWake()
+    self.wake_target = nil
+    if self.wakeup then self:_scheduleWake() end
 end
 
 -- 本地调度打包成 JSON（供推送给 NAS）
@@ -171,11 +194,12 @@ function Dashboard:_localSchedulePayload()
     }
 end
 
--- 把本地较新的调度推给 NAS（POST /schedule）
+-- 把本地较新的调度推给 NAS（POST /schedule）；若被拒则立即对齐 NAS 回传的最终节奏
 function Dashboard:_pushSchedule()
     local base = self:_baseUrl()
-    if not base or not json then return end
+    if not base or not json then return nil end
     local payload = json.encode(self:_localSchedulePayload())
+    local body
     local ok = pcall(function()
         local chunks = {}
         local _, code = http.request{
@@ -184,12 +208,30 @@ function Dashboard:_pushSchedule()
             headers = { ["Content-Type"] = "application/json", ["Content-Length"] = tostring(#payload) },
             sink = ltn12.sink.table(chunks),
         }
-        if code ~= 200 then logger.warn("Dashboard: push schedule failed", code) end
+        if code ~= 200 then
+            logger.warn("Dashboard: push schedule failed", code)
+            return
+        end
+        body = table.concat(chunks)
     end)
-    if not ok then logger.warn("Dashboard: push schedule error") end
+    if not ok then logger.warn("Dashboard: push schedule error"); return nil end
+    local pok, resp = pcall(function() return json.decode(body or "") end)
+    if not pok or type(resp) ~= "table" then return nil end
+    if resp.applied == false and type(resp.schedule) == "table" then
+        self:_applySchedule(resp.schedule)
+        self:_rescheduleWake()
+        logger.info("Dashboard: push rejected, adopted NAS schedule", tostring(resp.schedule.schedule_version))
+    else
+        local ver = tonumber(resp.schedule and resp.schedule.schedule_version)
+        if ver then
+            G_reader_settings:saveSetting(K_REMOTE_VERSION, math.floor(ver))
+            G_reader_settings:flush()
+        end
+    end
+    return resp
 end
 
--- 每次拉取画报前调用：谁的版本新就用谁的，双端保持一致
+-- 每次拉取画报前调用：比对版本与内容，谁的新用谁的；同版本内容不同以 NAS 为准
 function Dashboard:_syncSchedule()
     local base = self:_baseUrl()
     if not base or not json then return end
@@ -206,14 +248,19 @@ function Dashboard:_syncSchedule()
     local rv = tonumber(remote.schedule_version) or 0
     local lv = self:_version()
     if rv > lv then
-        -- NAS 较新：覆盖本地，重排闹钟
+        -- NAS 较新：覆盖本地，立即重排闹钟
         self:_applySchedule(remote)
-        self.wake_target = nil
+        self:_rescheduleWake()
         logger.info("Dashboard: schedule pulled from NAS", rv)
     elseif rv < lv then
         -- 本地较新：推给 NAS，让其与本地一致
         self:_pushSchedule()
         logger.info("Dashboard: schedule pushed to NAS", lv)
+    elseif self:_scheduleSignature(remote) ~= self:_scheduleSignature(self:_localSchedulePayload()) then
+        -- 版本相同但内容不同：以 NAS 管理页为准，立即统一
+        self:_applySchedule(remote)
+        self:_rescheduleWake()
+        logger.info("Dashboard: schedule content aligned to NAS", rv)
     end
 end
 
@@ -562,7 +609,7 @@ function Dashboard:_setToken()
         title = _("设备配对码"),
         input = self:_token(),
         input_hint = "ABCD2345",
-        description = _("在 NAS 管理页「设备管理」里复制这台设备的配对码；留空则显示默认画布。"),
+        description = _("在 NAS 管理页「设备管理」里复制这台设备的配对码；留空则显示默认画报。"),
         buttons = {
             {{
                 text = _("取消"),
@@ -575,7 +622,7 @@ function Dashboard:_setToken()
                     G_reader_settings:saveSetting(K_TOKEN, v)
                     G_reader_settings:flush()
                     UIManager:close(dialog)
-                    self:_toast(v ~= "" and _("配对码已保存") or _("已清空配对码，改用默认画布"))
+                    self:_toast(v ~= "" and _("配对码已保存") or _("已清空配对码，改用默认画报"))
                 end,
             }},
         },
@@ -626,8 +673,11 @@ end
 
 -- 本地改动调度后刷新版本并推给 NAS（谁新用谁）
 function Dashboard:_bumpVersion()
-    local ver = math.max(os.time() * 1000, self:_version() + 1)
+    -- 设备时钟可能慢于 NAS，至少比最近见过的 NAS 版本更新，保证本地改动能被采纳
+    local remote = tonumber(self:_get(K_REMOTE_VERSION, 0)) or 0
+    local ver = math.max(os.time() * 1000, self:_version() + 1, remote + 1)
     G_reader_settings:saveSetting(K_VERSION, ver)
+    G_reader_settings:saveSetting(K_REMOTE_VERSION, ver)
     G_reader_settings:flush()
     self:_pushSchedule()
 end
@@ -654,7 +704,7 @@ function Dashboard:_setInterval()
                 text = _("确定"),
                 is_enter_default = true,
                 callback = function()
-                    local v = tonumber(((dialog:getInputText() or ""):gsub("%s+", "")))
+                    local v = tonumber((dialog:getInputText() or ""):gsub("%s+", ""))
                     if v and v >= 5 and v <= 1440 then
                         G_reader_settings:saveSetting(K_INTERVAL, math.floor(v))
                         self:_bumpVersion()
@@ -760,13 +810,13 @@ function Dashboard:_showGuide()
 在本菜单「纸间设置」里：
   · NAS 地址 —— 填上面那行地址（含 http:// 也可以）
   · 端口 —— 默认 18188
-  · 设备配对码 —— 想让这台设备显示独立内容，就在管理页「设备管理」添加设备、复制配对码填这里；留空则显示默认画布
+  · 设备配对码 —— 想让这台设备显示独立内容，就在管理页「设备管理」添加设备、复制配对码填这里；留空则显示默认画报
   · 出报节奏 / 静默时段 —— 在管理页改会自动同步到这里，这里改也会同步回去
 填好后点「测试连接」，通了就会按出报节奏自动收图。
 
 常见问题
 · 提示连接失败：确认服务端已开机、两端在同一局域网、IP 和端口没写错。
-· 一直没新图：画报是在服务端生成的，先去管理页点「现在出一期」。设备只显示已生成的画报。
+· 一直没新图：画报是在服务端生成的，先去管理页点「立即出报」。设备只显示已生成的画报。
 · 设备与服务端时间差太远会影响节奏同步，建议两端都开网络自动对时。
 ]])
     UIManager:show(TextViewer:new{
@@ -807,7 +857,7 @@ function Dashboard:addToMainMenu(menu_items)
             {
                 text_func = function()
                     local t = self:_token()
-                    return _("设备配对码：") .. (t ~= "" and t or _("未设置（默认画布）"))
+                    return _("设备配对码：") .. (t ~= "" and t or _("未设置（默认画报）"))
                 end,
                 callback = function() self:_setToken() end,
             },
