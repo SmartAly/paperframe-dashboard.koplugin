@@ -35,6 +35,7 @@ local DEFAULT_PORT = "18188"
 -- 配置项存进 G_reader_settings，跨重启保留
 local K_HOST = "paperframe_host"
 local K_PORT = "paperframe_port"
+local K_TOKEN = "paperframe_token"               -- 设备配对码：填了就走 /d/<token>/ 独立内容，不填走默认画布
 -- 调度字段与 NAS 端保持同名同义，供双端同步（谁的版本新用谁的）
 local K_MODE = "paperframe_mode"                 -- "interval" | "daily"
 local K_INTERVAL = "paperframe_interval_minutes"
@@ -61,6 +62,7 @@ end
 
 function Dashboard:_host() return tostring(self:_get(K_HOST, "")) end
 function Dashboard:_port() return tostring(self:_get(K_PORT, DEFAULT_PORT)) end
+function Dashboard:_token() return (tostring(self:_get(K_TOKEN, "")):gsub("%s+", "")):upper() end
 function Dashboard:_quietStart() return tonumber(self:_get(K_QUIET_START, 30)) or 30 end
 function Dashboard:_quietEnd() return tonumber(self:_get(K_QUIET_END, 420)) or 420 end
 
@@ -104,8 +106,12 @@ function Dashboard:_baseUrl()
     if host == "" then return nil end
     if not host:match("^https?://") then host = "http://" .. host end
     -- 用户若把端口也写进 IP，就不重复拼端口
-    if host:match(":%d+$") then return host end
-    return host .. ":" .. self:_port()
+    local base
+    if host:match(":%d+$") then base = host else base = host .. ":" .. self:_port() end
+    -- 填了配对码就走设备专属路径，服务端据此返回这台设备的独立画布与内容
+    local token = self:_token()
+    if token ~= "" then base = base .. "/d/" .. token end
+    return base
 end
 
 function Dashboard:_toast(text)
@@ -550,6 +556,34 @@ function Dashboard:_setPort()
     dialog:onShowKeyboard()
 end
 
+function Dashboard:_setToken()
+    local dialog
+    dialog = InputDialog:new{
+        title = _("设备配对码"),
+        input = self:_token(),
+        input_hint = "ABCD2345",
+        description = _("在 NAS 管理页「设备管理」里复制这台设备的配对码；留空则显示默认画布。"),
+        buttons = {
+            {{
+                text = _("取消"),
+                callback = function() UIManager:close(dialog) end,
+            }, {
+                text = _("确定"),
+                is_enter_default = true,
+                callback = function()
+                    local v = (dialog:getInputText() or ""):gsub("%s+", ""):upper()
+                    G_reader_settings:saveSetting(K_TOKEN, v)
+                    G_reader_settings:flush()
+                    UIManager:close(dialog)
+                    self:_toast(v ~= "" and _("配对码已保存") or _("已清空配对码，改用默认画布"))
+                end,
+            }},
+        },
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
 function Dashboard:_setQuiet()
     local hh = function(m) return string.format("%02d", math.floor(m / 60)) end
     local mm = function(m) return string.format("%02d", m % 60) end
@@ -726,6 +760,7 @@ function Dashboard:_showGuide()
 在本菜单「纸间设置」里：
   · NAS 地址 —— 填上面那行地址（含 http:// 也可以）
   · 端口 —— 默认 18188
+  · 设备配对码 —— 想让这台设备显示独立内容，就在管理页「设备管理」添加设备、复制配对码填这里；留空则显示默认画布
   · 出报节奏 / 静默时段 —— 在管理页改会自动同步到这里，这里改也会同步回去
 填好后点「测试连接」，通了就会按出报节奏自动收图。
 
@@ -768,6 +803,13 @@ function Dashboard:addToMainMenu(menu_items)
             {
                 text_func = function() return _("端口：") .. self:_port() end,
                 callback = function() self:_setPort() end,
+            },
+            {
+                text_func = function()
+                    local t = self:_token()
+                    return _("设备配对码：") .. (t ~= "" and t or _("未设置（默认画布）"))
+                end,
+                callback = function() self:_setToken() end,
             },
             {
                 text_func = function()
