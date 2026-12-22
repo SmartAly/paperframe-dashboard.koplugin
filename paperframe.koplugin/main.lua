@@ -283,7 +283,7 @@ end
 
 -- 全屏画报遮罩：唤醒与恢复 WiFi 期间始终显示旧画报，拉到新画报后原地替换，
 -- 全程不露出 KOReader 桌面，实现「旧画报 -> 新画报」直接过渡。
-function Dashboard:_showOverlay(path)
+function Dashboard:_showOverlay(path, refreshtype)
     path = path or IMAGE
     if not path or not lfs.attributes(path) then return false end
     self:_closeOverlay()
@@ -305,7 +305,9 @@ function Dashboard:_showOverlay(path)
     -- 且 _repaint 跳过其下方一切绘制（桌面、状态栏、旧屏保）。
     widget.modal = true
     widget.covers_fullscreen = true
-    UIManager:show(widget, "full")
+    -- 遮罩画的还是当前旧画报，画面内容不变，用局部刷新即可，省一次全屏闪烁；
+    -- 真正换新图时只由屏保重绘做唯一一次全刷。
+    UIManager:show(widget, refreshtype or "partial")
     self.overlay_widget = widget
     return true
 end
@@ -323,10 +325,12 @@ function Dashboard:_finishPaperFetch(updated)
     local state = powerd and powerd:getPowerdState()
     -- 阅读态手动刷新不弹屏保；唤醒过渡态（有遮罩）必须重绘屏保
     local was_screen = state == "screenSaver" or state == "suspended" or self.overlay_widget ~= nil
-    if updated and self.overlay_widget then self:_showOverlay(IMAGE) end
+    -- 降级过 active 时，_finishWifiWake 的 toggleSuspend() 回屏保会由
+    -- intoScreenSaver 画出新图；再调 _refreshScreensaver 就是多余的一次全刷。
+    local entered_active = self.wifi_stage == "active"
     local silent_wifi = self.wifi_stage == "screenSaver"
     if self.wifi_wake_deadline or self.wifi_stage then self:_finishWifiWake() end
-    if updated and was_screen then self:_refreshScreensaver() end
+    if updated and was_screen and not entered_active then self:_refreshScreensaver() end
     self:_closeOverlay()
     if silent_wifi then pcall(function() NetworkMgr:disableWifi() end) end
 end
@@ -366,7 +370,7 @@ function Dashboard:_fetchPaper(silent)
     end
 
     local tmp = IMAGE .. ".new"
-    local ok = pcall(function()
+    local ok, downloaded = pcall(function()
         -- 用 table sink 收进内存再写文件：ltn12.sink.file 会自行关闭句柄且返回值顺序不一致，
         -- 在设备固件自带的 luasocket 上容易踩坑。
         local chunks = {}
@@ -377,7 +381,7 @@ function Dashboard:_fetchPaper(silent)
         out:close()
         return true
     end)
-    if ok then
+    if ok and downloaded then
         os.rename(tmp, IMAGE)
         local mf = assert(io.open(MD5FILE, "w"))
         mf:write(md5 .. "\n")
@@ -424,8 +428,8 @@ function Dashboard:init()
     if self.wakeup then
         self.wake_callback = function()
             logger.info("Dashboard: RTC wakeup", os.time())
-            -- 先用旧画报盖住屏幕，再恢复 WiFi 并拉新画报；全程不露桌面
-            self:_showOverlay()
+            -- 唤醒时不急着刷屏：屏保态直连成功就完全不用遮罩，省一次全刷；
+            -- 只有降级 active 前才会盖旧画报遮罩，全程不露桌面。
             self.wake_target = nil
             UIManager:nextTick(function() self:_scheduleWake() end)
             self:_restoreWakeWifi(function()
@@ -537,7 +541,6 @@ function Dashboard:_restoreWakeWifi(on_ready)
         if on_ready then on_ready() end
         return
     end
-    self:_showOverlay()
     NetworkMgr:restoreWifiAsync()
     pcall(function() NetworkMgr:scheduleConnectivityCheck() end)
     self.wifi_wait_start = os.time()
@@ -558,10 +561,11 @@ function Dashboard:_pollWifiReady(on_ready)
     end
     local powerd = Device:getPowerDevice()
     if self.wifi_stage == "screenSaver" and elapsed >= WIFI_SILENT_LIMIT then
-        -- 屏保态直连失败：保持旧画报遮罩，短暂进 active 让系统恢复 WiFi
+        -- 屏保态直连失败：进 active 的同一帧前用局部刷新盖住旧画报，再短暂切 active 恢复 WiFi
         self.wifi_stage = "active"
         self.wifi_wake_deadline = os.time() + WIFI_ACTIVE_LIMIT
         logger.info("Dashboard: fallback to active for Wi-Fi (overlay holds old paper)")
+        self:_showOverlay(nil, "partial")
         powerd:toggleSuspend()
     elseif self.wifi_stage == "active" and elapsed >= WIFI_SILENT_LIMIT + WIFI_ACTIVE_LIMIT then
         -- 彻底超时：回屏保并兜底拉一次，仍由遮罩挡住桌面
