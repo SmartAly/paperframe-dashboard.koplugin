@@ -23,6 +23,8 @@ local InputDialog = require("ui/widget/inputdialog")
 local InfoMessage = require("ui/widget/infomessage")
 local TextViewer = require("ui/widget/textviewer")
 local ImageWidget = require("ui/widget/imagewidget")
+local InputContainer = require("ui/widget/container/inputcontainer")
+local Geom = require("ui/geometry")
 local Screen = Device.screen
 
 local DATA_DIR = DataStorage:getDataDir() .. "/paperframe"
@@ -281,57 +283,75 @@ function Dashboard:_fetchText(url)
     return table.concat(chunks)
 end
 
--- 全屏画报遮罩：唤醒与恢复 WiFi 期间始终显示旧画报，拉到新画报后原地替换，
--- 全程不露出 KOReader 桌面，实现「旧画报 -> 新画报」直接过渡。
-function Dashboard:_showOverlay(path, refreshtype)
-    path = path or IMAGE
-    if not path or not lfs.attributes(path) then return false end
-    self:_closeOverlay()
-    local ok, widget = pcall(function()
+-- ---------- 画面层 ----------
+-- 插件自己持有一块「全屏画面」widget 作为唯一显示面，不再借用 KOReader 屏保：
+--   * Screensaver 模块的 show 在墨水屏上每次都先 Screen:refreshFull 闪白、再
+--     UIManager:show(widget, "full") 全刷，一次唤醒能闪两下；
+--   * 先关掉旧屏保 widget 再 show 新的，关掉那一步会把桌面重绘出来。
+-- 这里只做「把新画报刷上屏」这一件事，一次 UIManager:show(frame, "full") 即一次全刷，
+-- 画面层是 modal + covers_fullscreen，压住屏保、状态栏与桌面，_repaint 也会跳过其下方。
+function Dashboard:_showFrame(refreshtype)
+    if not lfs.attributes(IMAGE) then return false end
+    local ok, image = pcall(function()
         return ImageWidget:new{
-            file = path,
+            file = IMAGE,
             width = Screen:getWidth(),
             height = Screen:getHeight(),
             file_do_cache = false,
         }
     end)
-    if not ok or not widget then
-        logger.warn("Dashboard: overlay image failed", tostring(widget))
+    if not ok or not image then
+        logger.warn("Dashboard: frame image failed", tostring(image))
         return false
     end
-    -- KOReader 屏保是 modal，普通 widget 会被插到 modal 之下；唤醒时重绘的
-    -- 顶部状态栏也会盖到非 modal 遮罩上，露出右上角半条状态栏。
-    -- 遮罩必须是 modal + covers_fullscreen，让它压在所有底层 widget 之上，
-    -- 且 _repaint 跳过其下方一切绘制（桌面、状态栏、旧屏保）。
-    widget.modal = true
-    widget.covers_fullscreen = true
-    -- 遮罩画的还是当前旧画报，画面内容不变，用局部刷新即可，省一次全屏闪烁；
-    -- 真正换新图时只由屏保重绘做唯一一次全刷。
-    UIManager:show(widget, refreshtype or "partial")
-    self.overlay_widget = widget
+    local frame = InputContainer:new{
+        dimen = Geom:new{ x = 0, y = 0, w = Screen:getWidth(), h = Screen:getHeight() },
+        [1] = image,
+    }
+    frame.modal = true
+    frame.covers_fullscreen = true
+    -- 用户主动点屏幕时把画面层收掉，露出正常界面（RTC 唤醒不会有触摸，不受影响）
+    frame:registerTouchZones{
+        {
+            id = "paperframe_dismiss",
+            ges = "tap",
+            screen_zone = { ratio_x = 0, ratio_y = 0, ratio_w = 1, ratio_h = 1 },
+            handler = function()
+                self:_dismissFrame()
+                return true
+            end,
+        },
+    }
+    -- 先 show 新的再关旧的：新画面已覆盖全屏，关旧的那次重绘仍从新画面开始，不会露桌面
+    local old = self.frame_widget
+    UIManager:show(frame, refreshtype or "full")
+    self.frame_widget = frame
+    if old then UIManager:close(old) end
     return true
 end
 
-function Dashboard:_closeOverlay()
-    if self.overlay_widget then
-        UIManager:close(self.overlay_widget)
-        self.overlay_widget = nil
-    end
+function Dashboard:_dismissFrame()
+    if not self.frame_widget then return end
+    UIManager:close(self.frame_widget)
+    self.frame_widget = nil
+    -- 顺手把 KOReader 自己的屏保也收掉，让用户能回到正常界面
+    pcall(function() Screensaver:close_widget() end)
+    Device.screen_saver_mode = false
 end
 
--- 拉图结束后的画面/网络收尾：新屏保先在遮罩下画好，再撤遮罩，杜绝闪桌面
+-- 拉图结束后的画面/网络收尾：先把新画报刷上屏（唯一一次全刷），再回屏保。
+-- 回屏保时不碰 screen_saver_mode、也不关屏保 widget，Kindle:intoScreenSaver 见
+-- screen_saver_mode 为真就会跳过 Screensaver:setup/show，因此不会再有多余闪烁。
 function Dashboard:_finishPaperFetch(updated)
     local powerd = Device:getPowerDevice()
     local state = powerd and powerd:getPowerdState()
-    -- 阅读态手动刷新不弹屏保；唤醒过渡态（有遮罩）必须重绘屏保
-    local was_screen = state == "screenSaver" or state == "suspended" or self.overlay_widget ~= nil
-    -- 降级过 active 时，_finishWifiWake 的 toggleSuspend() 回屏保会由
-    -- intoScreenSaver 画出新图；再调 _refreshScreensaver 就是多余的一次全刷。
-    local entered_active = self.wifi_stage == "active"
+    -- 唤醒过渡（wifi_stage/wifi_wake_deadline 非空）时设备可能正处于我们临时拉起的
+    -- active 态，这时屏幕仍是画报、不是用户在阅读，必须刷；阅读态手动刷新才不弹画报。
+    local wake_transition = self.wifi_stage ~= nil or self.wifi_wake_deadline ~= nil
+    local was_screen = state == "screenSaver" or state == "suspended" or wake_transition
     local silent_wifi = self.wifi_stage == "screenSaver"
+    if updated and was_screen then self:_showFrame("full") end
     if self.wifi_wake_deadline or self.wifi_stage then self:_finishWifiWake() end
-    if updated and was_screen and not entered_active then self:_refreshScreensaver() end
-    self:_closeOverlay()
     if silent_wifi then pcall(function() NetworkMgr:disableWifi() end) end
 end
 
@@ -383,6 +403,8 @@ function Dashboard:_fetchPaper(silent)
     end)
     if ok and downloaded then
         os.rename(tmp, IMAGE)
+        -- 立刻同步 mtime，避免 10 秒后的轮询把同一张图再刷一遍（白闪一次）
+        self.last_mtime = self:_imageMtime()
         local mf = assert(io.open(MD5FILE, "w"))
         mf:write(md5 .. "\n")
         mf:close()
@@ -428,8 +450,8 @@ function Dashboard:init()
     if self.wakeup then
         self.wake_callback = function()
             logger.info("Dashboard: RTC wakeup", os.time())
-            -- 唤醒时不急着刷屏：屏保态直连成功就完全不用遮罩，省一次全刷；
-            -- 只有降级 active 前才会盖旧画报遮罩，全程不露桌面。
+            -- 唤醒时不刷屏：屏幕本来就停在上一次的画报上（e-ink 不掉电不重绘），
+            -- 整轮唤醒只在新画报到达时刷一次。
             self.wake_target = nil
             UIManager:nextTick(function() self:_scheduleWake() end)
             self:_restoreWakeWifi(function()
@@ -561,14 +583,14 @@ function Dashboard:_pollWifiReady(on_ready)
     end
     local powerd = Device:getPowerDevice()
     if self.wifi_stage == "screenSaver" and elapsed >= WIFI_SILENT_LIMIT then
-        -- 屏保态直连失败：进 active 的同一帧前用局部刷新盖住旧画报，再短暂切 active 恢复 WiFi
+        -- 屏保态直连失败：短暂切 active 恢复 WiFi。此刻屏幕上仍是当前画报
+        -- （KOReader 屏保或插件画面层），resume 不会重绘，所以不需要任何遮罩刷新。
         self.wifi_stage = "active"
         self.wifi_wake_deadline = os.time() + WIFI_ACTIVE_LIMIT
-        logger.info("Dashboard: fallback to active for Wi-Fi (overlay holds old paper)")
-        self:_showOverlay(nil, "partial")
+        logger.info("Dashboard: fallback to active for Wi-Fi")
         powerd:toggleSuspend()
     elseif self.wifi_stage == "active" and elapsed >= WIFI_SILENT_LIMIT + WIFI_ACTIVE_LIMIT then
-        -- 彻底超时：回屏保并兜底拉一次，仍由遮罩挡住桌面
+        -- 彻底超时：回屏保并兜底拉一次，画面仍是当前画报
         logger.warn("Dashboard: wifi restore timed out")
         self.wifi_wait_start = nil
         self.wifi_stage = nil
@@ -586,12 +608,9 @@ function Dashboard:_finishWifiWake()
     self.wifi_stage = nil
     local powerd = Device:getPowerDevice()
     if powerd:getPowerdState() == "active" then
-        -- tap 模式下屏保 widget 是延迟关闭的：进 active 后 widget 没真正关、
-        -- Device.screen_saver_mode 仍为 true。回屏保时 intoScreenSaver 见
-        -- true 就跳过 setup/show，屏幕停在旧图；这里强制复位再由 _refreshScreensaver 重绘。
-        pcall(function() Screensaver:close_widget() end)
-        Device.screen_saver_mode = false
-        logger.info("Dashboard: leaving active -> full screensaver redraw")
+        -- 回屏保：screen_saver_mode 仍为真，Kindle:intoScreenSaver 会跳过
+        -- Screensaver:setup/show，屏幕保持已刷好的画报，不会再闪。
+        logger.info("Dashboard: leaving active -> back to screensaver")
         powerd:toggleSuspend()
     end
 end
@@ -615,32 +634,27 @@ function Dashboard:_tick()
     local mt = self:_imageMtime()
     if mt > 0 and mt ~= self.last_mtime then
         self.last_mtime = mt
-        -- 只在屏保/休眠状态重绘：正在阅读（active）时只记录新图，不弹壁纸打断用户。
+        -- 只在屏保/休眠状态重绘：正在阅读（active）时只记录新图，不弹画报打断用户。
+        -- 自己拉图写盘时已在 _finishPaperFetch 里刷过屏，并同步了 last_mtime，
+        -- 所以这里只处理「外部改动了图片文件」的情况，不会重复刷同一张。
         local powerd = Device:getPowerDevice()
         local state = powerd and powerd:getPowerdState()
-        if state == "screenSaver" or state == "suspended" then
-            self:_refreshScreensaver()
+        if state == "screenSaver" or state == "suspended" or self.wifi_wake_deadline then
+            self:_showFrame("full")
         else
             logger.info("Dashboard: image updated while active, skip redraw")
         end
-        if self.wifi_wake_deadline then
-            self:_finishWifiWake()
-            self:_closeOverlay()
-        end
+        if self.wifi_wake_deadline then self:_finishWifiWake() end
     elseif self.wifi_wake_deadline and os.time() >= self.wifi_wake_deadline then
         self:_finishWifiWake()
-        self:_closeOverlay()
     end
     self:_schedule()
 end
 
+-- 菜单「刷新看板」：把当前画报重新刷上屏（阅读态下由用户主动触发，可接受一次全刷）
 function Dashboard:_refreshScreensaver()
-    if Screensaver.screensaver_widget then
-        UIManager:close(Screensaver.screensaver_widget)
-    end
-    Screensaver:setup()
-    Screensaver:show()
-    logger.info("Dashboard: screensaver refreshed")
+    self.last_mtime = self:_imageMtime()
+    self:_showFrame("full")
 end
 
 -- ---------- 设置菜单 ----------
