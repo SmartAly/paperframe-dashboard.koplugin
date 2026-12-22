@@ -22,14 +22,19 @@ http.TIMEOUT = 12
 local InputDialog = require("ui/widget/inputdialog")
 local InfoMessage = require("ui/widget/infomessage")
 local TextViewer = require("ui/widget/textviewer")
+local ImageWidget = require("ui/widget/imagewidget")
+local Screen = Device.screen
 
 local DATA_DIR = DataStorage:getDataDir() .. "/paperframe"
 local IMAGE = DATA_DIR .. "/paper.png"
 local MD5FILE = DATA_DIR .. "/paper.md5"
 local POLL_SEC = 10
 local MIN_WAKE_LEAD = 180
-local FETCH_DELAY = 12          -- 唤醒后等多久再拉图（给 WiFi 恢复留时间）
+local FETCH_DELAY = 4           -- 唤醒后尽快开始联网/拉图（连上即拉，不再干等）
 local FETCH_LAG = 300           -- 拉图时刻 = 生图点 + 5 分钟（给 NAS 生图留足时间，避免扑空）
+local WIFI_RETRY_SEC = 2        -- 等待 WiFi 恢复的轮询间隔
+local WIFI_SILENT_LIMIT = 30    -- 屏保态直连最多等 30 秒，超时才短暂进 active
+local WIFI_ACTIVE_LIMIT = 55    -- 降级 active 态最多等 55 秒
 local DEFAULT_PORT = "18188"
 
 -- 配置项存进 G_reader_settings，跨重启保留
@@ -109,7 +114,7 @@ function Dashboard:_baseUrl()
     -- 用户若把端口也写进 IP，就不重复拼端口
     local base
     if host:match(":%d+$") then base = host else base = host .. ":" .. self:_port() end
-    -- 填了配对码就走设备专属路径，服务端据此返回这台设备的独立画布与内容
+    -- 填了配对码就走设备专属路径，服务端据此返回这台设备的独立画报与内容
     local token = self:_token()
     if token ~= "" then base = base .. "/d/" .. token end
     return base
@@ -276,12 +281,57 @@ function Dashboard:_fetchText(url)
     return table.concat(chunks)
 end
 
+-- 全屏画报遮罩：唤醒与恢复 WiFi 期间始终显示旧画报，拉到新画报后原地替换，
+-- 全程不露出 KOReader 桌面，实现「旧画报 -> 新画报」直接过渡。
+function Dashboard:_showOverlay(path)
+    path = path or IMAGE
+    if not path or not lfs.attributes(path) then return false end
+    self:_closeOverlay()
+    local ok, widget = pcall(function()
+        return ImageWidget:new{
+            file = path,
+            width = Screen:getWidth(),
+            height = Screen:getHeight(),
+            file_do_cache = false,
+        }
+    end)
+    if not ok or not widget then
+        logger.warn("Dashboard: overlay image failed", tostring(widget))
+        return false
+    end
+    UIManager:show(widget, "full")
+    self.overlay_widget = widget
+    return true
+end
+
+function Dashboard:_closeOverlay()
+    if self.overlay_widget then
+        UIManager:close(self.overlay_widget)
+        self.overlay_widget = nil
+    end
+end
+
+-- 拉图结束后的画面/网络收尾：新屏保先在遮罩下画好，再撤遮罩，杜绝闪桌面
+function Dashboard:_finishPaperFetch(updated)
+    local powerd = Device:getPowerDevice()
+    local state = powerd and powerd:getPowerdState()
+    -- 阅读态手动刷新不弹屏保；唤醒过渡态（有遮罩）必须重绘屏保
+    local was_screen = state == "screenSaver" or state == "suspended" or self.overlay_widget ~= nil
+    if updated and self.overlay_widget then self:_showOverlay(IMAGE) end
+    local silent_wifi = self.wifi_stage == "screenSaver"
+    if self.wifi_wake_deadline or self.wifi_stage then self:_finishWifiWake() end
+    if updated and was_screen then self:_refreshScreensaver() end
+    self:_closeOverlay()
+    if silent_wifi then pcall(function() NetworkMgr:disableWifi() end) end
+end
+
 -- silent=true 表示后台自动拉取，不弹提示
 function Dashboard:_fetchPaper(silent)
     if self.fetching then return end
     local base = self:_baseUrl()
     if not base then
         if not silent then self:_toast(_("请先设置 NAS 地址（见「使用说明」）")) end
+        self:_finishPaperFetch(false)
         return
     end
     self.fetching = true
@@ -294,6 +344,7 @@ function Dashboard:_fetchPaper(silent)
         logger.warn("Dashboard: md5 fetch failed", base)
         if not silent then self:_toast(_("连接失败，请检查 IP 与端口")) end
         self.fetching = false
+        self:_finishPaperFetch(false)
         return
     end
     md5 = md5:gsub("%s+", "")
@@ -304,6 +355,7 @@ function Dashboard:_fetchPaper(silent)
     if md5 ~= "" and md5 == old then
         logger.info("Dashboard: no new paper", md5)
         self.fetching = false
+        self:_finishPaperFetch(false)
         return false
     end
 
@@ -326,18 +378,16 @@ function Dashboard:_fetchPaper(silent)
         mf:close()
         logger.info("Dashboard: paper updated", md5)
         if not silent then self:_toast(_("画报已更新")) end
-        -- 立刻重绘：若在屏保/休眠态，直接换图
-        local powerd = Device:getPowerDevice()
-        local state = powerd and powerd:getPowerdState()
-        if state == "screenSaver" or state == "suspended" then
-            self:_refreshScreensaver()
-        end
+        self.fetching = false
+        self:_finishPaperFetch(true)
+        return true
     else
         os.remove(tmp)
         logger.warn("Dashboard: image download failed", base)
         if not silent then self:_toast(_("下载画报失败")) end
     end
     self.fetching = false
+    self:_finishPaperFetch(false)
     return true
 end
 
@@ -368,11 +418,13 @@ function Dashboard:init()
     if self.wakeup then
         self.wake_callback = function()
             logger.info("Dashboard: RTC wakeup", os.time())
-            self:_restoreWakeWifi()
-            -- 唤醒后拉一次画报（等 WiFi 恢复）
-            UIManager:scheduleIn(FETCH_DELAY, function() self:_fetchPaper(true) end)
+            -- 先用旧画报盖住屏幕，再恢复 WiFi 并拉新画报；全程不露桌面
+            self:_showOverlay()
             self.wake_target = nil
             UIManager:nextTick(function() self:_scheduleWake() end)
+            self:_restoreWakeWifi(function()
+                UIManager:scheduleIn(FETCH_DELAY, function() self:_fetchPaper(true) end)
+            end)
         end
         local powerd = Device:getPowerDevice()
         local original_check = powerd.checkUnexpectedWakeup
@@ -472,25 +524,61 @@ function Dashboard:_scheduleWake(before_suspend)
     logger.info("Dashboard: RTC target", self.wake_target, "mode", self:_mode(), "fetch lag", FETCH_LAG)
 end
 
-function Dashboard:_restoreWakeWifi()
-    if NetworkMgr:isConnected() then return end
+-- 唤醒后优先在屏保态直接恢复 WiFi：kindleEnableWifi 走 lipc，无需把设备切到 active。
+-- 只有当屏保态直连确实失败时，才短暂进 active 恢复 WiFi，且整个期间由旧画报遮罩覆盖。
+function Dashboard:_restoreWakeWifi(on_ready)
+    if NetworkMgr:isConnected() then
+        if on_ready then on_ready() end
+        return
+    end
+    self:_showOverlay()
     NetworkMgr:restoreWifiAsync()
-    UIManager:scheduleIn(8, function()
-        local powerd = Device:getPowerDevice()
-        if NetworkMgr:isConnected() or powerd:getPowerdState() ~= "screenSaver" then return end
-        -- tap 模式下屏保 widget 是延迟关闭的：进 active 后 widget 没真正关、
-        -- Device.screen_saver_mode 仍为 true。回屏保时 intoScreenSaver 见
-        -- true 就跳过 setup/show，屏幕停在旧图（这就是「不自动换图」的根因）。
-        self.wifi_wake_deadline = os.time() + 55
-        logger.info("Dashboard: entering active state for Wi-Fi")
+    pcall(function() NetworkMgr:scheduleConnectivityCheck() end)
+    self.wifi_wait_start = os.time()
+    self.wifi_stage = "screenSaver"
+    self:_pollWifiReady(on_ready)
+end
+
+function Dashboard:_pollWifiReady(on_ready)
+    if not self.wifi_wait_start then return end
+    local elapsed = os.time() - self.wifi_wait_start
+    if NetworkMgr:isConnected() then
+        local stage = self.wifi_stage
+        self.wifi_wait_start = nil
+        -- 保留 wifi_stage / wifi_wake_deadline，交由 _finishPaperFetch 拉完图后统一回屏保并关 WiFi
+        logger.info("Dashboard: wifi ready in", elapsed, "stage", stage)
+        if on_ready then on_ready() end
+        return
+    end
+    local powerd = Device:getPowerDevice()
+    if self.wifi_stage == "screenSaver" and elapsed >= WIFI_SILENT_LIMIT then
+        -- 屏保态直连失败：保持旧画报遮罩，短暂进 active 让系统恢复 WiFi
+        self.wifi_stage = "active"
+        self.wifi_wake_deadline = os.time() + WIFI_ACTIVE_LIMIT
+        logger.info("Dashboard: fallback to active for Wi-Fi (overlay holds old paper)")
         powerd:toggleSuspend()
-    end)
+    elseif self.wifi_stage == "active" and elapsed >= WIFI_SILENT_LIMIT + WIFI_ACTIVE_LIMIT then
+        -- 彻底超时：回屏保并兜底拉一次，仍由遮罩挡住桌面
+        logger.warn("Dashboard: wifi restore timed out")
+        self.wifi_wait_start = nil
+        self.wifi_stage = nil
+        self.wifi_wake_deadline = nil
+        self:_finishWifiWake()
+        if on_ready then on_ready() end
+        return
+    end
+    UIManager:scheduleIn(WIFI_RETRY_SEC, function() self:_pollWifiReady(on_ready) end)
 end
 
 function Dashboard:_finishWifiWake()
     self.wifi_wake_deadline = nil
+    self.wifi_wait_start = nil
+    self.wifi_stage = nil
     local powerd = Device:getPowerDevice()
     if powerd:getPowerdState() == "active" then
+        -- tap 模式下屏保 widget 是延迟关闭的：进 active 后 widget 没真正关、
+        -- Device.screen_saver_mode 仍为 true。回屏保时 intoScreenSaver 见
+        -- true 就跳过 setup/show，屏幕停在旧图；这里强制复位再由 _refreshScreensaver 重绘。
         pcall(function() Screensaver:close_widget() end)
         Device.screen_saver_mode = false
         logger.info("Dashboard: leaving active -> full screensaver redraw")
@@ -525,9 +613,13 @@ function Dashboard:_tick()
         else
             logger.info("Dashboard: image updated while active, skip redraw")
         end
-        if self.wifi_wake_deadline then self:_finishWifiWake() end
+        if self.wifi_wake_deadline then
+            self:_finishWifiWake()
+            self:_closeOverlay()
+        end
     elseif self.wifi_wake_deadline and os.time() >= self.wifi_wake_deadline then
         self:_finishWifiWake()
+        self:_closeOverlay()
     end
     self:_schedule()
 end
