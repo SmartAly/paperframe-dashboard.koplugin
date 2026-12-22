@@ -52,6 +52,8 @@ local K_QUIET_END = "paperframe_quiet_end"
 local K_VERSION = "paperframe_schedule_version"  -- 毫秒时间戳
 local K_REMOTE_VERSION = "paperframe_remote_schedule_version" -- 最近一次见到的 NAS 版本，保证本地改动始终较新
 local K_LEGACY_WAKE = "paperframe_wake_minutes"  -- 旧字段，仅用于一次性迁移
+local K_ENABLED = "paperframe_enabled"           -- 到点自动更新开关，与 NAS 的 enabled 同步
+local HEARTBEAT_SEC = 6 * 3600                   -- 暂停期心跳：只问一次状态，不拉图
 
 local Dashboard = WidgetContainer:extend{
     name = "paperframe",
@@ -93,6 +95,8 @@ function Dashboard:_dailyTimes()
     return list
 end
 function Dashboard:_version() return tonumber(self:_get(K_VERSION, 0)) or 0 end
+-- 到点自动更新是否开启：默认开；NAS 明确下发 false 时才进入「暂停 + 低频心跳」。
+function Dashboard:_enabled() return G_reader_settings:readSetting(K_ENABLED) ~= false end
 
 -- 一次性迁移：旧版只有唤醒间隔（分钟），把它并进新的 interval 模式
 function Dashboard:_migrateLegacy()
@@ -168,6 +172,7 @@ function Dashboard:_applySchedule(s)
         G_reader_settings:saveSetting(K_VERSION, ver)
         G_reader_settings:saveSetting(K_REMOTE_VERSION, ver)
     end
+    if type(s.enabled) == "boolean" then G_reader_settings:saveSetting(K_ENABLED, s.enabled) end
     G_reader_settings:flush()
 end
 
@@ -181,6 +186,7 @@ function Dashboard:_scheduleSignature(s)
         .. "|" .. tostring(times or "")
         .. "|" .. tostring(math.floor(tonumber(s.quiet_start) or 0))
         .. "|" .. tostring(math.floor(tonumber(s.quiet_end) or 0))
+        .. "|" .. tostring(s.enabled ~= false)
 end
 
 -- 采纳新节奏后清掉旧 RTC 闹钟并立即重排
@@ -198,6 +204,7 @@ function Dashboard:_localSchedulePayload()
         quiet_start = self:_quietStart(),
         quiet_end = self:_quietEnd(),
         schedule_version = self:_version(),
+        enabled = self:_enabled(),
     }
 end
 
@@ -454,6 +461,19 @@ function Dashboard:init()
             -- 整轮唤醒只在新画报到达时刷一次。
             self.wake_target = nil
             UIManager:nextTick(function() self:_scheduleWake() end)
+            if not self:_enabled() then
+                -- 暂停期心跳：只问一次调度，不拉图、不刷屏。若 NAS 已恢复启用，
+                -- 这里立刻接回正常拉图流程，不必再等下一个心跳。
+                self:_restoreWakeWifi(function()
+                    self:_syncSchedule()
+                    if self:_enabled() then
+                        UIManager:scheduleIn(FETCH_DELAY, function() self:_fetchPaper(true) end)
+                    else
+                        self:_finishWifiWake()
+                    end
+                end)
+                return
+            end
             self:_restoreWakeWifi(function()
                 UIManager:scheduleIn(FETCH_DELAY, function() self:_fetchPaper(true) end)
             end)
@@ -490,9 +510,17 @@ function Dashboard:init()
     self.ui.menu:registerToMainMenu(self)
     self.last_mtime = self:_imageMtime()
     self:_schedule()
-    -- 启动即拉一次：刚装好或重启后不必等下一个唤醒点；此时 WiFi 通常已由 KOReader 恢复
+    -- 启动即对齐一次：刚装好或重启后不必等下一个唤醒点；此时 WiFi 通常已由 KOReader 恢复。
+    -- 暂停状态下只同步节奏、不拉图，免得白跑一趟。
     if self:_baseUrl() then
-        UIManager:scheduleIn(FETCH_DELAY, function() self:_fetchPaper(true) end)
+        UIManager:scheduleIn(FETCH_DELAY, function()
+            if self:_enabled() then
+                self:_fetchPaper(true)
+            else
+                self:_syncSchedule()
+                self:_scheduleWake()
+            end
+        end)
     end
     logger.info("Dashboard: plugin started")
 end
@@ -543,6 +571,15 @@ function Dashboard:_scheduleWake(before_suspend)
     local threshold = before_suspend and now + MIN_WAKE_LEAD or now - 90
     if self.wake_target and self.wake_target >= threshold then return end
     self.wakeup:removeTasks(nil, self.wake_callback)
+
+    if not self:_enabled() then
+        -- 自动更新已暂停：不再按 interval 白唤醒拉图，只留一条低频心跳去问 NAS「恢复了没有」。
+        -- 心跳不受静默时段限制，否则夜里暂停、早上恢复也会一直同步不到。
+        self.wake_target = now + HEARTBEAT_SEC
+        self.wakeup:addTask(HEARTBEAT_SEC, self.wake_callback)
+        logger.info("Dashboard: paused, heartbeat in", HEARTBEAT_SEC)
+        return
+    end
 
     local slot = self:_nextPaperSlot(now)
     if not slot then
