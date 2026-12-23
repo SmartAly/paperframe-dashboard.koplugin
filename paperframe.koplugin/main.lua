@@ -172,7 +172,13 @@ function Dashboard:_applySchedule(s)
         G_reader_settings:saveSetting(K_VERSION, ver)
         G_reader_settings:saveSetting(K_REMOTE_VERSION, ver)
     end
-    if type(s.enabled) == "boolean" then G_reader_settings:saveSetting(K_ENABLED, s.enabled) end
+    if type(s.enabled) == "boolean" then
+        G_reader_settings:saveSetting(K_ENABLED, s.enabled)
+    else
+        -- 老服务端（0.8.25 及更早）的 /schedule 不带 enabled：暂停语义无从确认。
+        -- 此时一律按「开启」处理，免得本地残留的 false 把设备锁进 6 小时心跳、再也拉不到新图。
+        G_reader_settings:saveSetting(K_ENABLED, true)
+    end
     G_reader_settings:flush()
 end
 
@@ -514,10 +520,11 @@ function Dashboard:init()
     -- 暂停状态下只同步节奏、不拉图，免得白跑一趟。
     if self:_baseUrl() then
         UIManager:scheduleIn(FETCH_DELAY, function()
+            -- 先对齐节奏再决定要不要拉图：本地残留的 enabled 可能已经过时
+            self:_syncSchedule()
             if self:_enabled() then
                 self:_fetchPaper(true)
             else
-                self:_syncSchedule()
                 self:_scheduleWake()
             end
         end)
