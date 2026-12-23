@@ -54,6 +54,7 @@ local K_REMOTE_VERSION = "paperframe_remote_schedule_version" -- 最近一次见
 local K_LEGACY_WAKE = "paperframe_wake_minutes"  -- 旧字段，仅用于一次性迁移
 local K_ENABLED = "paperframe_enabled"           -- 到点自动更新开关，与 NAS 的 enabled 同步
 local HEARTBEAT_SEC = 6 * 3600                   -- 暂停期心跳：只问一次状态，不拉图
+local PLUGIN_VERSION = "0.2.0"                   -- 必须与 _meta.lua 的 version 一致（门禁会校验）
 
 local Dashboard = WidgetContainer:extend{
     name = "paperframe",
@@ -303,8 +304,9 @@ end
 --   * 先关掉旧屏保 widget 再 show 新的，关掉那一步会把桌面重绘出来。
 -- 这里只做「把新画报刷上屏」这一件事，一次 UIManager:show(frame, "full") 即一次全刷，
 -- 画面层是 modal + covers_fullscreen，压住屏保、状态栏与桌面，_repaint 也会跳过其下方。
-function Dashboard:_showFrame(refreshtype)
-    if not lfs.attributes(IMAGE) then return false end
+-- 构造一块「整屏画面」widget（只构造，不显示）
+function Dashboard:_buildFrame()
+    if not lfs.attributes(IMAGE) then return nil end
     local ok, image = pcall(function()
         return ImageWidget:new{
             file = IMAGE,
@@ -315,7 +317,7 @@ function Dashboard:_showFrame(refreshtype)
     end)
     if not ok or not image then
         logger.warn("Dashboard: frame image failed", tostring(image))
-        return false
+        return nil
     end
     local frame = InputContainer:new{
         dimen = Geom:new{ x = 0, y = 0, w = Screen:getWidth(), h = Screen:getHeight() },
@@ -335,6 +337,42 @@ function Dashboard:_showFrame(refreshtype)
             end,
         },
     }
+    return frame
+end
+
+-- 零刷新铺层：只把画面层压到栈顶，一个像素都不重绘。
+-- UIManager:show 不传 refreshtype 时走 _refresh(nil)，而 _refresh 对 nil 直接 return，
+-- 所以这一步用户完全看不见；但栈顶从此是一块 covers_fullscreen 的 modal，
+-- _repaint 只会画它，底下的首页、状态栏都不会被画出来。
+function Dashboard:_pinFrame()
+    if not lfs.attributes(IMAGE) then return false end
+    local frame = self.frame_widget
+    if frame then
+        -- 已有画面层：只把它顶到栈顶，不新建、不刷新，避免重复压栈造成泄漏
+        local stack = UIManager._window_stack
+        if stack then
+            for i = #stack, 1, -1 do
+                if stack[i] and stack[i].widget == frame then
+                    if i ~= #stack then
+                        table.remove(stack, i)
+                        table.insert(stack, { x = 0, y = 0, widget = frame })
+                    end
+                    return true
+                end
+            end
+        end
+        return true
+    end
+    local new = self:_buildFrame()
+    if not new then return false end
+    UIManager:show(new) -- 不传 refreshtype = 不刷屏
+    self.frame_widget = new
+    return true
+end
+
+function Dashboard:_showFrame(refreshtype)
+    local frame = self:_buildFrame()
+    if not frame then return false end
     -- 先 show 新的再关旧的：新画面已覆盖全屏，关旧的那次重绘仍从新画面开始，不会露桌面
     local old = self.frame_widget
     UIManager:show(frame, refreshtype or "full")
@@ -466,6 +504,10 @@ function Dashboard:init()
             -- 唤醒时不刷屏：屏幕本来就停在上一次的画报上（e-ink 不掉电不重绘），
             -- 整轮唤醒只在新画报到达时刷一次。
             self.wake_target = nil
+            -- 唤醒第一件事：用旧画报零刷新铺满屏。之后 WiFi 恢复可能要临时切 active，
+            -- 那时 KOReader 会 resume 重绘，但有这块 covers_fullscreen 的画面层在栈顶，
+            -- 首页与状态栏都不会被画出来，用户看到的始终是那张画报。
+            self:_pinFrame()
             UIManager:nextTick(function() self:_scheduleWake() end)
             if not self:_enabled() then
                 -- 暂停期心跳：只问一次调度，不拉图、不刷屏。若 NAS 已恢复启用，
@@ -631,6 +673,9 @@ function Dashboard:_pollWifiReady(on_ready)
         -- （KOReader 屏保或插件画面层），resume 不会重绘，所以不需要任何遮罩刷新。
         self.wifi_stage = "active"
         self.wifi_wake_deadline = os.time() + WIFI_ACTIVE_LIMIT
+        -- 切 active 会让 KOReader resume 并重绘 ReaderUI：先把画面层顶到栈顶（零刷新），
+        -- 这样首页、标题栏、状态栏都被挡住，屏幕上一直是旧画报，直到新图到达才全刷一次。
+        self:_pinFrame()
         logger.info("Dashboard: fallback to active for Wi-Fi")
         powerd:toggleSuspend()
     elseif self.wifi_stage == "active" and elapsed >= WIFI_SILENT_LIMIT + WIFI_ACTIVE_LIMIT then
@@ -661,6 +706,14 @@ end
 
 function Dashboard:onSuspend()
     if self.wakeup then self:_scheduleWake(true) end
+end
+
+-- 唤醒过渡期间（正在恢复 WiFi / 刚从 active 回来）KOReader 会 resume 并重绘界面。
+-- 这里把画面层重新顶到栈顶，保证任何时候都不会把首页和状态栏画出来。
+function Dashboard:onResume()
+    if self.wifi_stage or self.wifi_wake_deadline then
+        self:_pinFrame()
+    end
 end
 
 function Dashboard:_imageMtime()
@@ -1000,7 +1053,9 @@ function Dashboard:addToMainMenu(menu_items)
     local hh = function(m) return string.format("%02d", math.floor(m / 60)) end
     local mm = function(m) return string.format("%02d", m % 60) end
     menu_items.paperframe = {
-        text = _("纸间设置"),
+        -- 菜单标题带上版本：KOReader 的「更多工具」里看不到插件列表，
+        -- 不带版本就没法判断设备上跑的到底是哪一版。
+        text = _("纸间设置") .. "  v" .. PLUGIN_VERSION,
         sorting_hint = "tools",
         sub_item_table = {
             {
@@ -1042,6 +1097,8 @@ function Dashboard:addToMainMenu(menu_items)
             { text = _("立即刷新画报"), callback = function() self:_fetchPaper() end },
             { text = _("刷新看板"), callback = function() self:_refreshScreensaver() end },
             { text = _("使用说明"), callback = function() self:_showGuide() end },
+            -- 版本行放最后，点一下不会有任何动作，只是让版本号随手可查
+            { text = _("插件版本：v") .. PLUGIN_VERSION, keep_menu_open = true, callback = function() end },
         },
     }
 end
