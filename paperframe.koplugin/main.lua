@@ -35,7 +35,9 @@ local MIN_WAKE_LEAD = 180
 local FETCH_DELAY = 4           -- 唤醒后尽快开始联网/拉图（连上即拉，不再干等）
 local FETCH_LAG = 300           -- 拉图时刻 = 生图点 + 5 分钟（给 NAS 生图留足时间，避免扑空）
 local WIFI_RETRY_SEC = 2        -- 等待 WiFi 恢复的轮询间隔
-local WIFI_SILENT_LIMIT = 30    -- 屏保态直连最多等 30 秒，超时才短暂进 active
+local WIFI_SILENT_LIMIT = 75    -- 屏保态直连最多等 75 秒：实测 PW3 要 32 秒，原来只等 30 秒
+                                -- 就降级进 active，白白把 KOReader 首页和状态栏画出来；
+                                -- 多等这一会儿换来「全程不进前台」，比任何遮罩都可靠
 local WIFI_ACTIVE_LIMIT = 55    -- 降级 active 态最多等 55 秒
 local DEFAULT_PORT = "18188"
 
@@ -54,7 +56,7 @@ local K_REMOTE_VERSION = "paperframe_remote_schedule_version" -- 最近一次见
 local K_LEGACY_WAKE = "paperframe_wake_minutes"  -- 旧字段，仅用于一次性迁移
 local K_ENABLED = "paperframe_enabled"           -- 到点自动更新开关，与 NAS 的 enabled 同步
 local HEARTBEAT_SEC = 6 * 3600                   -- 暂停期心跳：只问一次状态，不拉图
-local PLUGIN_VERSION = "0.2.1"                   -- 必须与 _meta.lua 的 version 一致（门禁会校验）
+local PLUGIN_VERSION = "0.2.2"                   -- 必须与 _meta.lua 的 version 一致（门禁会校验）
 
 local Dashboard = WidgetContainer:extend{
     name = "paperframe",
@@ -406,16 +408,18 @@ function Dashboard:_hideNativeStatusBar()
     end
     local handle = lipc.init("com.github.koreader.paperframe")
     if not handle then return false end
-    local hid = pcall(function()
-        handle:set_string_property("com.lab126.pillow", "interrogatePillow",
+    local ok_call, ret = pcall(function()
+        return handle:set_string_property("com.lab126.pillow", "interrogatePillow",
             '{"pillowId": "default_status_bar", "function": "nativeBridge.hideMe();"}')
     end)
     pcall(function() handle:close() end)
+    -- KOReader 运行期间 pillow 通常已被停掉，这里多半返回 8(lipcErrNoSuchProperty)，
+    -- 属于预期情况；记下真实返回值，避免再用 pcall 的 true 误判成「已压下去」。
     if not self.statusbar_reported then
         self.statusbar_reported = true
-        logger.info("Dashboard: native status bar hide", tostring(hid))
+        logger.info("Dashboard: native status bar hide ret", tostring(ok_call and ret or "pcall-failed"))
     end
-    return hid
+    return ok_call and ret == 0
 end
 
 -- 拉图结束后的画面/网络收尾：先把新画报刷上屏（唯一一次全刷），再回屏保。
@@ -504,9 +508,70 @@ function Dashboard:_fetchPaper(silent)
     return true
 end
 
+-- ---------- 诊断：记录每一次刷屏的来源 ----------
+-- 墨水屏上「闪一下」= 一次 Screen:refresh* 调用。把调用者栈打出来，
+-- 就能确定多出来的闪烁是屏保、KOReader 自身重绘，还是本插件。
+-- 只在 DEBUG_TRACE 为真时安装，定位完就关掉。
+local DEBUG_TRACE = true
+
+-- 只在唤醒过渡窗口内记录，避免平时翻菜单也刷屏日志
+local trace_on = false
+local function traceWindow(seconds)
+    trace_on = true
+    UIManager:scheduleIn(seconds or 90, function() trace_on = false end)
+end
+
+local function installScreenTrace()
+    if not DEBUG_TRACE or Screen._pf_trace then return end
+    Screen._pf_trace = true
+    local function where()
+        local ok, tb = pcall(debug.traceback, "", 3)
+        if not ok or not tb then return "?" end
+        tb = tb:gsub("\n", " | "):gsub("%s+", " ")
+        return tb:sub(1, 300)
+    end
+    for _, name in ipairs({ "refreshFull", "refreshPartial", "refreshFast", "refreshUI", "clear", "refreshRegion" }) do
+        local orig = Screen[name]
+        if type(orig) == "function" then
+            Screen[name] = function(...)
+                if trace_on then logger.info("[TRACE] Screen:" .. name, where()) end
+                return orig(...)
+            end
+        end
+    end
+    local orig_refresh = UIManager._refresh
+    UIManager._refresh = function(self, mode, region, dither)
+        if trace_on then
+            logger.info("[TRACE] _refresh mode=" .. tostring(mode) .. " region=" .. tostring(region ~= nil), where())
+        end
+        return orig_refresh(self, mode, region, dither)
+    end
+    for _, name in ipairs({ "show", "setup", "close" }) do
+        local orig = Screensaver[name]
+        if type(orig) == "function" then
+            Screensaver[name] = function(...)
+                if trace_on then logger.info("[TRACE] Screensaver:" .. name, where()) end
+                return orig(...)
+            end
+        end
+    end
+    local powerd = Device:getPowerDevice()
+    if powerd and powerd.toggleSuspend then
+        local orig_toggle = powerd.toggleSuspend
+        powerd.toggleSuspend = function(self, ...)
+            if trace_on then
+                logger.info("[TRACE] powerd:toggleSuspend from " .. tostring(self:getPowerdState()), where())
+            end
+            return orig_toggle(self, ...)
+        end
+    end
+    logger.info("[TRACE] installed")
+end
+
 -- ---------- 初始化 ----------
 
 function Dashboard:init()
+    installScreenTrace()
     -- 旧版唤醒间隔迁移为统一调度字段
     self:_migrateLegacy()
     -- 确保画报目录存在（跨设备：KOReader 数据目录一定可写）
@@ -531,6 +596,7 @@ function Dashboard:init()
     if self.wakeup then
         self.wake_callback = function()
             logger.info("Dashboard: RTC wakeup", os.time())
+            traceWindow(90)
             -- 唤醒时不刷屏：屏幕本来就停在上一次的画报上（e-ink 不掉电不重绘），
             -- 整轮唤醒只在新画报到达时刷一次。
             self.wake_target = nil
@@ -676,6 +742,28 @@ function Dashboard:_scheduleWake(before_suspend)
     logger.info("Dashboard: RTC target", self.wake_target, "mode", self:_mode(), "fetch lag", FETCH_LAG)
 end
 
+-- 等待 WiFi / 拉图期间禁止自动休眠：屏保态最长要等 75 秒，中途被自动休眠
+-- 打断的话轮询回调再也不会触发，这一轮就永远卡住、也不再排下一次唤醒。
+function Dashboard:_holdAwake()
+    pcall(function()
+        local p = Device:getPowerDevice()
+        if p then
+            if p.setAutoSuspend then p:setAutoSuspend(false) end
+            if p.disableAutoSuspend then p:disableAutoSuspend() end
+        end
+    end)
+end
+
+function Dashboard:_releaseAwake()
+    pcall(function()
+        local p = Device:getPowerDevice()
+        if p then
+            if p.setAutoSuspend then p:setAutoSuspend(true) end
+            if p.enableAutoSuspend then p:enableAutoSuspend() end
+        end
+    end)
+end
+
 -- 唤醒后优先在屏保态直接恢复 WiFi：kindleEnableWifi 走 lipc，无需把设备切到 active。
 -- 只有当屏保态直连确实失败时，才短暂进 active 恢复 WiFi，且整个期间由旧画报遮罩覆盖。
 function Dashboard:_restoreWakeWifi(on_ready)
@@ -683,6 +771,7 @@ function Dashboard:_restoreWakeWifi(on_ready)
         if on_ready then on_ready() end
         return
     end
+    self:_holdAwake()
     NetworkMgr:restoreWifiAsync()
     pcall(function() NetworkMgr:scheduleConnectivityCheck() end)
     self.wifi_wait_start = os.time()
@@ -731,10 +820,17 @@ function Dashboard:_finishWifiWake()
     self.wifi_wake_deadline = nil
     self.wifi_wait_start = nil
     self.wifi_stage = nil
+    self:_releaseAwake()
     local powerd = Device:getPowerDevice()
     if powerd:getPowerdState() == "active" then
-        -- 回屏保：screen_saver_mode 仍为真，Kindle:intoScreenSaver 会跳过
-        -- Screensaver:setup/show，屏幕保持已刷好的画报，不会再闪。
+        -- 回屏保前先收掉 KOReader 自己的屏保 widget，并把 screen_saver_mode 置真。
+        -- 否则 Kindle:intoScreenSaver 会走 Screensaver:setup/show：在墨水屏上
+        -- 它必然先 Screen:clear() 闪白、再从画报目录随机挑一张画上来，
+        -- 把刚刷好的新画报盖回成旧图 —— 用户看到的就是
+        -- 「闪几下旧图 → 闪一下桌面 → 闪几下新图」。
+        local ss = Screensaver.screensaver_widget
+        if ss then pcall(function() UIManager:close(ss) end) end
+        Device.screen_saver_mode = true
         logger.info("Dashboard: leaving active -> back to screensaver")
         powerd:toggleSuspend()
     end
