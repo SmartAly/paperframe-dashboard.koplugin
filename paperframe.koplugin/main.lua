@@ -54,7 +54,7 @@ local K_REMOTE_VERSION = "paperframe_remote_schedule_version" -- 最近一次见
 local K_LEGACY_WAKE = "paperframe_wake_minutes"  -- 旧字段，仅用于一次性迁移
 local K_ENABLED = "paperframe_enabled"           -- 到点自动更新开关，与 NAS 的 enabled 同步
 local HEARTBEAT_SEC = 6 * 3600                   -- 暂停期心跳：只问一次状态，不拉图
-local PLUGIN_VERSION = "0.2.0"                   -- 必须与 _meta.lua 的 version 一致（门禁会校验）
+local PLUGIN_VERSION = "0.2.1"                   -- 必须与 _meta.lua 的 version 一致（门禁会校验）
 
 local Dashboard = WidgetContainer:extend{
     name = "paperframe",
@@ -390,6 +390,34 @@ function Dashboard:_dismissFrame()
     Device.screen_saver_mode = false
 end
 
+-- Kindle 原生状态栏（pillow 的 default_status_bar）不归 KOReader 的 widget 栈管：
+-- 它是系统 UI 层，在唤醒、联网、进出屏保时由系统自己画到最上面，koreader.sh 只在
+-- 启动时 hide 一次，运行中被系统重新 show 出来后就压不住了，于是画报右上角会露出
+-- 一条 WiFi/电池图标（用户看到的「半个状态栏」）。这里每次唤醒都重新 hide。
+-- liblipclua 不可用时静默跳过：非 Kindle 设备没有这个服务。
+function Dashboard:_hideNativeStatusBar()
+    local ok, lipc = pcall(require, "liblipclua")
+    if not ok or not lipc then
+        if not self.statusbar_reported then
+            self.statusbar_reported = true
+            logger.info("Dashboard: lipc unavailable, skip native status bar hide")
+        end
+        return false
+    end
+    local handle = lipc.init("com.github.koreader.paperframe")
+    if not handle then return false end
+    local hid = pcall(function()
+        handle:set_string_property("com.lab126.pillow", "interrogatePillow",
+            '{"pillowId": "default_status_bar", "function": "nativeBridge.hideMe();"}')
+    end)
+    pcall(function() handle:close() end)
+    if not self.statusbar_reported then
+        self.statusbar_reported = true
+        logger.info("Dashboard: native status bar hide", tostring(hid))
+    end
+    return hid
+end
+
 -- 拉图结束后的画面/网络收尾：先把新画报刷上屏（唯一一次全刷），再回屏保。
 -- 回屏保时不碰 screen_saver_mode、也不关屏保 widget，Kindle:intoScreenSaver 见
 -- screen_saver_mode 为真就会跳过 Screensaver:setup/show，因此不会再有多余闪烁。
@@ -403,6 +431,8 @@ function Dashboard:_finishPaperFetch(updated)
     local silent_wifi = self.wifi_stage == "screenSaver"
     if updated and was_screen then self:_showFrame("full") end
     if self.wifi_wake_deadline or self.wifi_stage then self:_finishWifiWake() end
+    -- 回屏保/休眠时系统会把原生状态栏重新 show 出来，画报右上角又会露出那条
+    self:_hideNativeStatusBar()
     if silent_wifi then pcall(function() NetworkMgr:disableWifi() end) end
 end
 
@@ -508,6 +538,7 @@ function Dashboard:init()
             -- 那时 KOReader 会 resume 重绘，但有这块 covers_fullscreen 的画面层在栈顶，
             -- 首页与状态栏都不会被画出来，用户看到的始终是那张画报。
             self:_pinFrame()
+            self:_hideNativeStatusBar()
             UIManager:nextTick(function() self:_scheduleWake() end)
             if not self:_enabled() then
                 -- 暂停期心跳：只问一次调度，不拉图、不刷屏。若 NAS 已恢复启用，
@@ -571,6 +602,9 @@ function Dashboard:init()
             end
         end)
     end
+    -- KOReader 启动脚本已经 hide 过一次原生状态栏，这里补一次：
+    -- 热重启插件时系统可能刚把它 show 回来，画报上就会多出右上角那条
+    self:_hideNativeStatusBar()
     logger.info("Dashboard: plugin started")
 end
 
@@ -664,6 +698,8 @@ function Dashboard:_pollWifiReady(on_ready)
         self.wifi_wait_start = nil
         -- 保留 wifi_stage / wifi_wake_deadline，交由 _finishPaperFetch 拉完图后统一回屏保并关 WiFi
         logger.info("Dashboard: wifi ready in", elapsed, "stage", stage)
+        -- 联网是系统重新 show 原生状态栏最常见的时机，连上就立刻压回去
+        self:_hideNativeStatusBar()
         if on_ready then on_ready() end
         return
     end
@@ -705,6 +741,7 @@ function Dashboard:_finishWifiWake()
 end
 
 function Dashboard:onSuspend()
+    self:_hideNativeStatusBar()
     if self.wakeup then self:_scheduleWake(true) end
 end
 
