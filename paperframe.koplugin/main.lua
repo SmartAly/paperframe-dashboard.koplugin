@@ -1,7 +1,7 @@
 -- dashboard.koplugin —— 纸间画报 KOReader 插件（通用版）
 -- 职责：从纸间服务端拉取最新画报，检测更新后重绘屏保（保持壁纸常驻，不露 KOReader 界面）
 -- 配置在插件菜单里设置：服务端地址、端口、出报节奏、静默时段
--- 服务端接口：/paper.md5（版本探测）、/paper.png（灰度画报）、/schedule（双端调度同步），均无需密码
+-- 服务端接口：/paper.md5（版本探测）、/paper.png（灰度画报）、/schedule（NAS 单向下发节奏），均无需密码
 -- 配套服务端（纸间 / paperframe）：需自行部署，见 README。本插件只负责拉取与显示。
 
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
@@ -35,28 +35,31 @@ local MIN_WAKE_LEAD = 180
 local FETCH_DELAY = 4           -- 唤醒后尽快开始联网/拉图（连上即拉，不再干等）
 local FETCH_LAG = 300           -- 拉图时刻 = 生图点 + 5 分钟（给 NAS 生图留足时间，避免扑空）
 local WIFI_RETRY_SEC = 2        -- 等待 WiFi 恢复的轮询间隔
-local WIFI_SILENT_LIMIT = 75    -- 屏保态直连最多等 75 秒：实测 PW3 要 32 秒，原来只等 30 秒
-                                -- 就降级进 active，白白把 KOReader 首页和状态栏画出来；
-                                -- 多等这一会儿换来「全程不进前台」，比任何遮罩都可靠
+local WIFI_SILENT_LIMIT = 8     -- 屏保态直连只试 8 秒。实测（10:05/10:10/10:15/10:41 四轮）
+                                -- 屏保态直连从来没连上过，每次都是切 active 后 2~4 秒才连上；
+                                -- 之前等 30~75 秒纯属空耗，把换图时间往后拖，还容易被系统
+                                -- 半路休眠打断。画面层已经压住屏幕，切 active 不会露出界面。
 local WIFI_ACTIVE_LIMIT = 55    -- 降级 active 态最多等 55 秒
+local SYNC_RETRY_SEC = 5        -- 节奏同步失败后的重试间隔（覆盖 WiFi 恢复 8~9 秒的时序）
+local SYNC_RETRY_MAX = 4        -- 最多重试 4 次，约 20 秒
 local DEFAULT_PORT = "18188"
 
 -- 配置项存进 G_reader_settings，跨重启保留
 local K_HOST = "paperframe_host"
 local K_PORT = "paperframe_port"
 local K_TOKEN = "paperframe_token"               -- 设备配对码：填了就走 /d/<token>/ 独立内容，不填走默认画报
--- 调度字段与 NAS 端保持同名同义，供双端同步（谁的版本新用谁的）
+-- 调度字段与 NAS /schedule 同名同义；NAS 是唯一事实源，本地只作缓存，不参与版本号仲裁
 local K_MODE = "paperframe_mode"                 -- "interval" | "daily"
 local K_INTERVAL = "paperframe_interval_minutes"
 local K_DAILY_TIMES = "paperframe_daily_times"   -- 逗号分隔的 HH:MM
 local K_QUIET_START = "paperframe_quiet_start"   -- 北京时间分钟数
 local K_QUIET_END = "paperframe_quiet_end"
-local K_VERSION = "paperframe_schedule_version"  -- 毫秒时间戳
-local K_REMOTE_VERSION = "paperframe_remote_schedule_version" -- 最近一次见到的 NAS 版本，保证本地改动始终较新
+local K_VERSION = "paperframe_schedule_version"  -- 最近一次从 NAS 采纳的版本号（仅诊断用）
+local K_REMOTE_VERSION = "paperframe_remote_schedule_version" -- 同上，旧字段保留兼容
 local K_LEGACY_WAKE = "paperframe_wake_minutes"  -- 旧字段，仅用于一次性迁移
 local K_ENABLED = "paperframe_enabled"           -- 到点自动更新开关，与 NAS 的 enabled 同步
 local HEARTBEAT_SEC = 6 * 3600                   -- 暂停期心跳：只问一次状态，不拉图
-local PLUGIN_VERSION = "0.2.2"                   -- 必须与 _meta.lua 的 version 一致（门禁会校验）
+local PLUGIN_VERSION = "0.2.5"                   -- 必须与 _meta.lua 的 version 一致（门禁会校验）
 
 local Dashboard = WidgetContainer:extend{
     name = "paperframe",
@@ -185,82 +188,29 @@ function Dashboard:_applySchedule(s)
     G_reader_settings:flush()
 end
 
--- 调度内容指纹：版本相同但内容不同时也能发现两端不一致
-function Dashboard:_scheduleSignature(s)
-    if type(s) ~= "table" then return "" end
-    local times = s.daily_times
-    if type(times) == "table" then times = table.concat(times, ",") end
-    return tostring(s.schedule_mode or "")
-        .. "|" .. tostring(math.floor(tonumber(s.interval_minutes) or 0))
-        .. "|" .. tostring(times or "")
-        .. "|" .. tostring(math.floor(tonumber(s.quiet_start) or 0))
-        .. "|" .. tostring(math.floor(tonumber(s.quiet_end) or 0))
-        .. "|" .. tostring(s.enabled ~= false)
-end
-
--- 采纳新节奏后清掉旧 RTC 闹钟并立即重排
+-- 采纳 NAS 下发的节奏后清掉旧 RTC 闹钟并立即重排
 function Dashboard:_rescheduleWake()
     self.wake_target = nil
     if self.wakeup then self:_scheduleWake() end
 end
 
--- 本地调度打包成 JSON（供推送给 NAS）
-function Dashboard:_localSchedulePayload()
-    return {
-        schedule_mode = self:_mode(),
-        interval_minutes = self:_intervalMinutes(),
-        daily_times = self:_dailyTimes(),
-        quiet_start = self:_quietStart(),
-        quiet_end = self:_quietEnd(),
-        schedule_version = self:_version(),
-        enabled = self:_enabled(),
-    }
-end
-
--- 把本地较新的调度推给 NAS（POST /schedule）；若被拒则立即对齐 NAS 回传的最终节奏
-function Dashboard:_pushSchedule()
-    local base = self:_baseUrl()
-    if not base or not json then return nil end
-    local payload = json.encode(self:_localSchedulePayload())
-    local body
-    local ok = pcall(function()
-        local chunks = {}
-        local _, code = http.request{
-            url = base .. "/schedule", method = "POST",
-            source = ltn12.source.string(payload),
-            headers = { ["Content-Type"] = "application/json", ["Content-Length"] = tostring(#payload) },
-            sink = ltn12.sink.table(chunks),
-        }
-        if code ~= 200 then
-            logger.warn("Dashboard: push schedule failed", code)
-            return
-        end
-        body = table.concat(chunks)
-    end)
-    if not ok then logger.warn("Dashboard: push schedule error"); return nil end
-    local pok, resp = pcall(function() return json.decode(body or "") end)
-    if not pok or type(resp) ~= "table" then return nil end
-    if resp.applied == false and type(resp.schedule) == "table" then
-        self:_applySchedule(resp.schedule)
-        self:_rescheduleWake()
-        logger.info("Dashboard: push rejected, adopted NAS schedule", tostring(resp.schedule.schedule_version))
-    else
-        local ver = tonumber(resp.schedule and resp.schedule.schedule_version)
-        if ver then
-            G_reader_settings:saveSetting(K_REMOTE_VERSION, math.floor(ver))
-            G_reader_settings:flush()
-        end
-    end
-    return resp
-end
-
--- 每次拉取画报前调用：比对版本与内容，谁的新用谁的；同版本内容不同以 NAS 为准
-function Dashboard:_syncSchedule()
+-- NAS 是节奏的唯一事实源：设备只把 /schedule 当缓存，绝不拿本地时钟造版本号反推 NAS。
+-- 每次联网（启动、网络恢复、测试连接、拉图前、暂停心跳）都无条件采纳 NAS 下发值；
+-- 失败时短间隔重试，覆盖「开机同步早于 WiFi 恢复」的时序（实测恢复需 8~9 秒，启动只等 4 秒）。
+function Dashboard:_syncSchedule(retry_left)
     local base = self:_baseUrl()
     if not base or not json then return end
     local body = self:_fetchText(base .. "/schedule")
     if not body then
         logger.warn("Dashboard: sync schedule failed")
+        local left = (retry_left or SYNC_RETRY_MAX) - 1
+        if left > 0 and not self.sync_retry_scheduled then
+            self.sync_retry_scheduled = true
+            UIManager:scheduleIn(SYNC_RETRY_SEC, function()
+                self.sync_retry_scheduled = false
+                self:_syncSchedule(left)
+            end)
+        end
         return
     end
     local ok, remote = pcall(function() return json.decode(body) end)
@@ -268,23 +218,9 @@ function Dashboard:_syncSchedule()
         logger.warn("Dashboard: bad schedule payload")
         return
     end
-    local rv = tonumber(remote.schedule_version) or 0
-    local lv = self:_version()
-    if rv > lv then
-        -- NAS 较新：覆盖本地，立即重排闹钟
-        self:_applySchedule(remote)
-        self:_rescheduleWake()
-        logger.info("Dashboard: schedule pulled from NAS", rv)
-    elseif rv < lv then
-        -- 本地较新：推给 NAS，让其与本地一致
-        self:_pushSchedule()
-        logger.info("Dashboard: schedule pushed to NAS", lv)
-    elseif self:_scheduleSignature(remote) ~= self:_scheduleSignature(self:_localSchedulePayload()) then
-        -- 版本相同但内容不同：以 NAS 管理页为准，立即统一
-        self:_applySchedule(remote)
-        self:_rescheduleWake()
-        logger.info("Dashboard: schedule content aligned to NAS", rv)
-    end
+    self:_applySchedule(remote)
+    self:_rescheduleWake()
+    logger.info("Dashboard: schedule pulled from NAS", tostring(remote.schedule_version))
 end
 
 -- ---------- 拉取画报 ----------
@@ -363,7 +299,11 @@ function Dashboard:_pinFrame()
                 end
             end
         end
-        return true
+        -- 画面层已经不在栈里了（KOReader 收 modal 时会把它关掉，而 frame_widget
+        -- 还留着旧引用）。这时候再「什么都不做」等于屏幕裸奔：重绘守卫查不到它、
+        -- 状态栏和首页就会画出来。必须重建一块压回栈顶，仍然零刷新。
+        logger.info("Dashboard: frame layer lost, re-pin")
+        self.frame_widget = nil
     end
     local new = self:_buildFrame()
     if not new then return false end
@@ -375,21 +315,25 @@ end
 function Dashboard:_showFrame(refreshtype)
     local frame = self:_buildFrame()
     if not frame then return false end
-    -- 先 show 新的再关旧的：新画面已覆盖全屏，关旧的那次重绘仍从新画面开始，不会露桌面
+    -- 先记下新画面层再 show：重绘守卫会拿 frame_widget 判断「这块是不是自己的」，
+    -- 若先 show 再赋值，过渡期里的 show 钩子会把旧画面层又顶回栈顶。
     local old = self.frame_widget
-    UIManager:show(frame, refreshtype or "full")
     self.frame_widget = frame
+    UIManager:show(frame, refreshtype or "full")
     if old then UIManager:close(old) end
     return true
 end
 
 function Dashboard:_dismissFrame()
     if not self.frame_widget then return end
-    UIManager:close(self.frame_widget)
+    -- 先把 frame_widget 置空，重绘守卫才肯放行关层后的重绘（否则界面会停在画报上）
+    local frame = self.frame_widget
     self.frame_widget = nil
+    UIManager:close(frame)
     -- 顺手把 KOReader 自己的屏保也收掉，让用户能回到正常界面
     pcall(function() Screensaver:close_widget() end)
     Device.screen_saver_mode = false
+    UIManager:setDirty("all", "full")
 end
 
 -- Kindle 原生状态栏（pillow 的 default_status_bar）不归 KOReader 的 widget 栈管：
@@ -422,6 +366,67 @@ function Dashboard:_hideNativeStatusBar()
     return ok_call and ret == 0
 end
 
+-- 唤醒过渡窗口：从 RTC 唤醒到回屏保这一小段时间里，屏幕上只允许有画报。
+-- 这段时间 KOReader 会自己 resume、重画首页、重挂状态栏，PW2 上状态栏甚至会被
+-- 重新 show 到画面层**上面**（比 PW3 多两次全刷，实测 11:20:17 那一轮）。
+function Dashboard:_inTransition()
+    return self.pf_transition_until ~= nil and os.time() <= self.pf_transition_until
+end
+
+-- 重绘守卫：画面层在栈顶时，把「画不到用户眼前」的重绘全部吞掉。
+-- 画面层的 modal + covers_fullscreen 只对 setDirty("all") 有效；KOReader 单独重绘
+-- 某个 widget 时（右上角状态栏更新 WiFi 图标就是这么做的），_repaint 从那个 widget
+-- 开始画，直接绕过全屏遮罩，于是画报右上角露出半条状态栏。
+-- 另一类多余闪烁是 setDirty("all", "full")：整屏全刷一次，屏幕上还是同一张画报，
+-- 用户看到的只是白闪。画报层盖着的时候这两种重绘都没有意义。
+function Dashboard:_installPaintGuard()
+    if UIManager._pf_paint_guard then return end
+    UIManager._pf_paint_guard = true
+    local orig = UIManager.setDirty
+    local orig_show = UIManager.show
+    local owner = self
+    local function stack_index(stack, widget)
+        if not stack then return nil end
+        for i = 1, #stack do
+            if stack[i] and stack[i].widget == widget then return i end
+        end
+        return nil
+    end
+    UIManager.setDirty = function(ui, widget, refreshtype, refreshregion, refreshdither)
+        local frame = owner.frame_widget
+        if frame then
+            local fidx = stack_index(ui._window_stack, frame)
+            if fidx then
+                -- setDirty(nil, ...) 与 setDirty("all", ...) 等价，都是整屏重绘
+                if widget == "all" or widget == nil then
+                    if refreshtype == "full" then
+                        logger.info("[GUARD] drop full repaint of all")
+                        return
+                    end
+                elseif type(widget) == "table" and widget ~= frame then
+                    local widx = stack_index(ui._window_stack, widget)
+                    -- 只在画报层下方时才吞：上方的对话框、菜单必须正常画
+                    if widx and widx < fidx then
+                        logger.info("[GUARD] drop repaint below frame", tostring(refreshtype))
+                        return
+                    end
+                end
+            end
+        end
+        return orig(ui, widget, refreshtype, refreshregion, refreshdither)
+    end
+    -- 唤醒过渡期内，KOReader 把状态栏之类的东西 show 到画面层上面时，
+    -- 立刻把画面层重新顶回栈顶（零刷新）。过渡期没有用户交互，压住是安全的。
+    UIManager.show = function(ui, widget, ...)
+        local result = orig_show(ui, widget, ...)
+        local frame = owner.frame_widget
+        if frame and widget ~= frame and owner:_inTransition() then
+            owner:_pinFrame()
+        end
+        return result
+    end
+end
+
 -- 拉图结束后的画面/网络收尾：先把新画报刷上屏（唯一一次全刷），再回屏保。
 -- 回屏保时不碰 screen_saver_mode、也不关屏保 widget，Kindle:intoScreenSaver 见
 -- screen_saver_mode 为真就会跳过 Screensaver:setup/show，因此不会再有多余闪烁。
@@ -451,7 +456,7 @@ function Dashboard:_fetchPaper(silent)
     end
     self.fetching = true
 
-    -- 每次拉取都比对双端调度，谁新用谁（在拉图前完成，覆盖后闹钟会在下次 tick 重排）
+    -- 拉图前先对齐 NAS 下发的节奏（覆盖后闹钟会在下次 tick 重排）
     self:_syncSchedule()
 
     local md5 = self:_fetchText(base .. "/paper.md5")
@@ -572,6 +577,8 @@ end
 
 function Dashboard:init()
     installScreenTrace()
+    -- 画面层在栈顶时吞掉下方重绘：状态栏与整屏白闪都靠它压住
+    self:_installPaintGuard()
     -- 旧版唤醒间隔迁移为统一调度字段
     self:_migrateLegacy()
     -- 确保画报目录存在（跨设备：KOReader 数据目录一定可写）
@@ -597,6 +604,9 @@ function Dashboard:init()
         self.wake_callback = function()
             logger.info("Dashboard: RTC wakeup", os.time())
             traceWindow(90)
+            -- 过渡期窗口：这 40 秒里屏幕上只允许有画报，期间被 show 出来的
+            -- 状态栏/首页都会被立刻压回画面层下面
+            self.pf_transition_until = os.time() + 40
             -- 唤醒时不刷屏：屏幕本来就停在上一次的画报上（e-ink 不掉电不重绘），
             -- 整轮唤醒只在新画报到达时刷一次。
             self.wake_target = nil
@@ -655,7 +665,8 @@ function Dashboard:init()
     self.ui.menu:registerToMainMenu(self)
     self.last_mtime = self:_imageMtime()
     self:_schedule()
-    -- 启动即对齐一次：刚装好或重启后不必等下一个唤醒点；此时 WiFi 通常已由 KOReader 恢复。
+    -- 启动即对齐一次：刚装好或重启后不必等下一个唤醒点；若此时 WiFi 尚未恢复，
+    -- _syncSchedule 会自动短间隔重试，不必依赖启动瞬间的网络时序。
     -- 暂停状态下只同步节奏、不拉图，免得白跑一趟。
     if self:_baseUrl() then
         UIManager:scheduleIn(FETCH_DELAY, function()
@@ -859,7 +870,19 @@ function Dashboard:_schedule()
     UIManager:scheduleIn(POLL_SEC, function() self:_tick() end)
 end
 
+-- KOReader 自己恢复 WiFi 时会广播 NetworkConnected；手动唤醒设备走的不是插件的唤醒流程，
+-- 这里即时补一次同步，让 NAS 管理页改的节奏立刻生效。
+function Dashboard:onNetworkConnected()
+    if self:_baseUrl() then self:_syncSchedule() end
+end
+
 function Dashboard:_tick()
+    -- 兜底：不依赖 KOReader 是否广播网络事件，检测到 WiFi 从断变连就对齐一次
+    local connected = NetworkMgr:isConnected()
+    if connected and not self.wifi_was_connected and self:_baseUrl() then
+        self:_syncSchedule()
+    end
+    self.wifi_was_connected = connected
     if self.wakeup then self:_scheduleWake() end
     local mt = self:_imageMtime()
     if mt > 0 and mt ~= self.last_mtime then
@@ -977,162 +1000,36 @@ function Dashboard:_setToken()
     dialog:onShowKeyboard()
 end
 
-function Dashboard:_setQuiet()
+-- 节奏与静默时段统一由 NAS 管理页设置，设备只展示从 /schedule 同步来的当前值。
+-- 不再提供本地编辑：设备时钟与 NAS 不一致时，本地生成版本号反推会打回管理页的改动。
+function Dashboard:_scheduleSubmenu()
     local hh = function(m) return string.format("%02d", math.floor(m / 60)) end
     local mm = function(m) return string.format("%02d", m % 60) end
-    local dialog
-    dialog = InputDialog:new{
-        title = _("静默时段（北京时间）"),
-        input = string.format("%s:%s-%s:%s", hh(self:_quietStart()), mm(self:_quietStart()),
-                              hh(self:_quietEnd()), mm(self:_quietEnd())),
-        input_hint = "00:30-07:00",
-        description = _("格式 HH:MM-HH:MM，时段内不唤醒更新"),
-        buttons = {
-            {{
-                text = _("取消"),
-                callback = function() UIManager:close(dialog) end,
-            }, {
-                text = _("确定"),
-                is_enter_default = true,
-                callback = function()
-                    local v = dialog:getInputText() or ""
-                    local sh, sm, eh, em = v:match("(%d%d):(%d%d)%s*-%s*(%d%d):(%d%d)")
-                    if sh and sm and eh and em then
-                        local s = tonumber(sh) * 60 + tonumber(sm)
-                        local e = tonumber(eh) * 60 + tonumber(em)
-                        G_reader_settings:saveSetting(K_QUIET_START, s)
-                        G_reader_settings:saveSetting(K_QUIET_END, e)
-                        self:_bumpVersion()
-                        self.wake_target = nil
-                        self:_toast(_("静默时段已保存，正在同步到 NAS"))
-                    else
-                        self:_toast(_("格式不正确"))
-                    end
-                    UIManager:close(dialog)
-                end,
-            }},
-        },
-    }
-    UIManager:show(dialog)
-    dialog:onShowKeyboard()
-end
-
--- 本地改动调度后刷新版本并推给 NAS（谁新用谁）
-function Dashboard:_bumpVersion()
-    -- 设备时钟可能慢于 NAS，至少比最近见过的 NAS 版本更新，保证本地改动能被采纳
-    local remote = tonumber(self:_get(K_REMOTE_VERSION, 0)) or 0
-    local ver = math.max(os.time() * 1000, self:_version() + 1, remote + 1)
-    G_reader_settings:saveSetting(K_VERSION, ver)
-    G_reader_settings:saveSetting(K_REMOTE_VERSION, ver)
-    G_reader_settings:flush()
-    self:_pushSchedule()
-end
-
-function Dashboard:_setMode(mode)
-    G_reader_settings:saveSetting(K_MODE, mode)
-    self:_bumpVersion()
-    self.wake_target = nil
-    self:_toast(mode == "daily" and _("已切换为每日定时，正在同步到 NAS") or _("已切换为固定间隔，正在同步到 NAS"))
-end
-
-function Dashboard:_setInterval()
-    local dialog
-    dialog = InputDialog:new{
-        title = _("固定间隔（分钟）"),
-        input = tostring(self:_intervalMinutes()),
-        input_hint = "360",
-        description = _("每隔多少分钟唤醒拉取一次，5–1440"),
-        buttons = {
-            {{
-                text = _("取消"),
-                callback = function() UIManager:close(dialog) end,
-            }, {
-                text = _("确定"),
-                is_enter_default = true,
-                callback = function()
-                    local v = tonumber((dialog:getInputText() or ""):gsub("%s+", ""))
-                    if v and v >= 5 and v <= 1440 then
-                        G_reader_settings:saveSetting(K_INTERVAL, math.floor(v))
-                        self:_bumpVersion()
-                        self.wake_target = nil
-                        self:_toast(_("间隔已保存，正在同步到 NAS"))
-                    else
-                        self:_toast(_("请输入 5–1440 之间的数字"))
-                    end
-                    UIManager:close(dialog)
-                end,
-            }},
-        },
-    }
-    UIManager:show(dialog)
-    dialog:onShowKeyboard()
-end
-
-function Dashboard:_setDailyTimes()
-    local dialog
-    dialog = InputDialog:new{
-        title = _("每日出报时间（北京时间）"),
-        input = table.concat(self:_dailyTimes(), ", "),
-        input_hint = "07:30, 21:00",
-        description = _("逗号分隔，最多 12 个时间点"),
-        buttons = {
-            {{
-                text = _("取消"),
-                callback = function() UIManager:close(dialog) end,
-            }, {
-                text = _("确定"),
-                is_enter_default = true,
-                callback = function()
-                    local raw = dialog:getInputText() or ""
-                    local list = {}
-                    for item in raw:gmatch("[^,]+") do
-                        local t = item:match("^%s*(%d%d):(%d%d)%s*$")
-                        if t then
-                            local h, m = item:match("(%d+):(%d+)")
-                            local hn, mn = tonumber(h), tonumber(m)
-                            if hn and mn and hn < 24 and mn < 60 then list[#list + 1] = t end
-                        end
-                    end
-                    if #list > 0 then
-                        G_reader_settings:saveSetting(K_DAILY_TIMES, table.concat(list, ","))
-                        self:_bumpVersion()
-                        self.wake_target = nil
-                        self:_toast(_("出报时间已保存，正在同步到 NAS"))
-                    else
-                        self:_toast(_("时间格式不正确"))
-                    end
-                    UIManager:close(dialog)
-                end,
-            }},
-        },
-    }
-    UIManager:show(dialog)
-    dialog:onShowKeyboard()
-end
-
-function Dashboard:_scheduleSubmenu()
-    local function modeItem(mode, label)
-        return {
-            text = label,
-            checked_func = function() return self:_mode() == mode end,
-            callback = function() self:_setMode(mode) end,
-        }
-    end
     return {
-        modeItem("interval", _("固定间隔")),
-        modeItem("daily", _("每日定时")),
         {
-            text_func = function() return string.format(_("间隔：%d 分钟"), self:_intervalMinutes()) end,
-            enabled_func = function() return self:_mode() == "interval" end,
-            callback = function() self:_setInterval() end,
+            text_func = function()
+                if self:_mode() == "daily" then
+                    local times = self:_dailyTimes()
+                    return _("当前：每日定时 ") .. (#times > 0 and table.concat(times, ", ") or _("未设置"))
+                end
+                return string.format(_("当前：每 %d 分钟"), self:_intervalMinutes())
+            end,
+            keep_menu_open = true,
+            callback = function() end,
         },
         {
             text_func = function()
-                local times = self:_dailyTimes()
-                return _("每日时间：") .. (#times > 0 and table.concat(times, ", ") or _("未设置"))
+                return string.format(_("静默时段：%s:%s-%s:%s"),
+                    hh(self:_quietStart()), mm(self:_quietStart()),
+                    hh(self:_quietEnd()), mm(self:_quietEnd()))
             end,
-            enabled_func = function() return self:_mode() == "daily" end,
-            callback = function() self:_setDailyTimes() end,
+            keep_menu_open = true,
+            callback = function() end,
+        },
+        {
+            text = _("节奏由 NAS 管理页统一设置，联网后自动同步到这里"),
+            keep_menu_open = true,
+            callback = function() end,
         },
     }
 end
@@ -1157,13 +1054,13 @@ function Dashboard:_showGuide()
   · NAS 地址 —— 填上面那行地址（含 http:// 也可以）
   · 端口 —— 默认 18188
   · 设备配对码 —— 想让这台设备显示独立内容，就在管理页「设备管理」添加设备、复制配对码填这里；留空则显示默认画报
-  · 出报节奏 / 静默时段 —— 在管理页改会自动同步到这里，这里改也会同步回去
+  · 出报节奏 / 静默时段 —— 统一在 NAS 管理页设置，联网后自动同步到这里；设备端只读
 填好后点「测试连接」，通了就会按出报节奏自动收图。
 
 常见问题
 · 提示连接失败：确认服务端已开机、两端在同一局域网、IP 和端口没写错。
 · 一直没新图：画报是在服务端生成的，先去管理页点「立即出报」。设备只显示已生成的画报。
-· 设备与服务端时间差太远会影响节奏同步，建议两端都开网络自动对时。
+· 管理页改了节奏但设备还没变：点一下「测试连接」或「立即刷新画报」即可立刻对齐。
 ]])
     UIManager:show(TextViewer:new{
         title = _("纸间画报 · 使用说明"),
@@ -1176,6 +1073,7 @@ function Dashboard:_testConnection()
     if not base then self:_toast(_("请先设置 NAS 地址（见「使用说明」）")); return end
     local md5 = self:_fetchText(base .. "/paper.md5")
     if md5 then
+        self:_syncSchedule()
         self:_toast(_("连接成功"))
     else
         self:_toast(_("连接失败，请检查 IP 与端口"))
@@ -1183,8 +1081,6 @@ function Dashboard:_testConnection()
 end
 
 function Dashboard:addToMainMenu(menu_items)
-    local hh = function(m) return string.format("%02d", math.floor(m / 60)) end
-    local mm = function(m) return string.format("%02d", m % 60) end
     menu_items.paperframe = {
         -- 菜单标题带上版本：KOReader 的「更多工具」里看不到插件列表，
         -- 不带版本就没法判断设备上跑的到底是哪一版。
@@ -1220,11 +1116,14 @@ function Dashboard:addToMainMenu(menu_items)
             },
             {
                 text_func = function()
+                    local hh = function(m) return string.format("%02d", math.floor(m / 60)) end
+                    local mm = function(m) return string.format("%02d", m % 60) end
                     return string.format(_("静默时段：%s:%s-%s:%s"),
                         hh(self:_quietStart()), mm(self:_quietStart()),
                         hh(self:_quietEnd()), mm(self:_quietEnd()))
                 end,
-                callback = function() self:_setQuiet() end,
+                keep_menu_open = true,
+                callback = function() self:_toast(_("节奏与静默时段请在 NAS 管理页修改")) end,
             },
             { text = _("测试连接"), callback = function() self:_testConnection() end },
             { text = _("立即刷新画报"), callback = function() self:_fetchPaper() end },
