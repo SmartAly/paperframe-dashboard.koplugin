@@ -66,6 +66,9 @@ local Dashboard = WidgetContainer:extend{
     is_doc_only = false,
     last_mtime = 0,
     fetching = false,
+    -- 用户已接管设备（手动唤醒后点掉画报 / 比闹钟早醒）。置真后这轮收尾只清状态，
+    -- 绝不 toggleSuspend，也不再把画报顶回栈顶盖住阅读界面。
+    user_took_over = false,
 }
 
 -- ---------- 配置读写 ----------
@@ -130,6 +133,22 @@ function Dashboard:_baseUrl()
     local token = self:_token()
     if token ~= "" then base = base .. "/d/" .. token end
     return base
+end
+
+-- 原生状态栏被隐藏后画报自己印电量：拉图时把 0–100 一起带回 NAS，
+-- 下次出图页脚就能显示「电量 87%」。取不到就返回空，不影响拉图。
+function Dashboard:_batteryQuery()
+    local ok, level = pcall(function()
+        local powerd = Device:getPowerDevice()
+        if not powerd then return nil end
+        if powerd.getCapacity then return powerd:getCapacity() end
+        if powerd.getBatteryLevel then return powerd:getBatteryLevel() end
+        return nil
+    end)
+    if ok and type(level) == "number" and level >= 0 and level <= 100 then
+        return "?battery=" .. tostring(math.floor(level + 0.5))
+    end
+    return ""
 end
 
 function Dashboard:_toast(text)
@@ -283,6 +302,8 @@ end
 -- 所以这一步用户完全看不见；但栈顶从此是一块 covers_fullscreen 的 modal，
 -- _repaint 只会画它，底下的首页、状态栏都不会被画出来。
 function Dashboard:_pinFrame()
+    -- 用户已经接管（点掉画报开始看书）：不许再把画报顶回栈顶盖住阅读界面
+    if self.user_took_over then return false end
     if not lfs.attributes(IMAGE) then return false end
     local frame = self.frame_widget
     if frame then
@@ -326,6 +347,9 @@ end
 
 function Dashboard:_dismissFrame()
     if not self.frame_widget then return end
+    -- 用户自己点了屏幕 = 设备归用户了。这轮拉图收尾不许再把设备关回屏保，
+    -- 否则用户唤醒后最多 55 秒（WIFI_ACTIVE_LIMIT）就会被踢回锁屏。
+    self.user_took_over = true
     -- 先把 frame_widget 置空，重绘守卫才肯放行关层后的重绘（否则界面会停在画报上）
     local frame = self.frame_widget
     self.frame_widget = nil
@@ -438,7 +462,8 @@ function Dashboard:_finishPaperFetch(updated)
     local wake_transition = self.wifi_stage ~= nil or self.wifi_wake_deadline ~= nil
     local was_screen = state == "screenSaver" or state == "suspended" or wake_transition
     local silent_wifi = self.wifi_stage == "screenSaver"
-    if updated and was_screen then self:_showFrame("full") end
+    -- 用户已接管时不许再刷画报：那一下会盖在正在看的书上
+    if updated and was_screen and not self.user_took_over then self:_showFrame("full") end
     if self.wifi_wake_deadline or self.wifi_stage then self:_finishWifiWake() end
     -- 回屏保/休眠时系统会把原生状态栏重新 show 出来，画报右上角又会露出那条
     self:_hideNativeStatusBar()
@@ -459,7 +484,8 @@ function Dashboard:_fetchPaper(silent)
     -- 拉图前先对齐 NAS 下发的节奏（覆盖后闹钟会在下次 tick 重排）
     self:_syncSchedule()
 
-    local md5 = self:_fetchText(base .. "/paper.md5")
+    local battery = self:_batteryQuery()
+    local md5 = self:_fetchText(base .. "/paper.md5" .. battery)
     if not md5 then
         logger.warn("Dashboard: md5 fetch failed", base)
         if not silent then self:_toast(_("连接失败，请检查 IP 与端口")) end
@@ -484,7 +510,7 @@ function Dashboard:_fetchPaper(silent)
         -- 用 table sink 收进内存再写文件：ltn12.sink.file 会自行关闭句柄且返回值顺序不一致，
         -- 在设备固件自带的 luasocket 上容易踩坑。
         local chunks = {}
-        local res, code = http.request{ url = base .. "/paper.png", sink = ltn12.sink.table(chunks) }
+        local res, code = http.request{ url = base .. "/paper.png" .. battery, sink = ltn12.sink.table(chunks) }
         if res ~= 1 or code ~= 200 then return false end
         local out = assert(io.open(tmp, "wb"))
         out:write(table.concat(chunks))
@@ -603,6 +629,8 @@ function Dashboard:init()
     if self.wakeup then
         self.wake_callback = function()
             logger.info("Dashboard: RTC wakeup", os.time())
+            -- 每一轮自动唤醒都从「用户没接管」开始（上一轮的手动唤醒不能带到这一轮）
+            self.user_took_over = false
             traceWindow(90)
             -- 过渡期窗口：这 40 秒里屏幕上只允许有画报，期间被 show 出来的
             -- 状态栏/首页都会被立刻压回画面层下面
@@ -645,6 +673,9 @@ function Dashboard:init()
                 and task.epoch > now and task.epoch - now <= 90 then
                 logger.info("Dashboard: handling early RTC wake", task.epoch - now)
                 self.wake_callback()
+                -- 比闹钟早醒只可能是用户自己按了电源键/翻盖：这轮拉完图不许把设备关回去，
+                -- 否则用户刚唤醒就被插件踢回锁屏（checkUnexpectedWakeup 之后才会进 active）
+                self.user_took_over = true
                 self.wakeup:removeTasks(nil, self.wake_callback)
                 return
             end
@@ -828,10 +859,19 @@ function Dashboard:_pollWifiReady(on_ready)
 end
 
 function Dashboard:_finishWifiWake()
+    local took_over = self.user_took_over
     self.wifi_wake_deadline = nil
     self.wifi_wait_start = nil
     self.wifi_stage = nil
+    self.user_took_over = false
     self:_releaseAwake()
+    if took_over then
+        -- 用户手动唤醒并点掉了画报：设备现在归用户。只清掉这轮状态、恢复自动休眠，
+        -- 不碰 screen_saver_mode、不 toggleSuspend —— 到点自动锁屏该由用户的
+        -- 自动休眠设置决定，不是插件把正在看书的人关回去。
+        logger.info("Dashboard: user took over, skip returning to screensaver")
+        return
+    end
     local powerd = Device:getPowerDevice()
     if powerd:getPowerdState() == "active" then
         -- 回屏保前先收掉 KOReader 自己的屏保 widget，并把 screen_saver_mode 置真。
@@ -892,7 +932,9 @@ function Dashboard:_tick()
         -- 所以这里只处理「外部改动了图片文件」的情况，不会重复刷同一张。
         local powerd = Device:getPowerDevice()
         local state = powerd and powerd:getPowerdState()
-        if state == "screenSaver" or state == "suspended" or self.wifi_wake_deadline then
+        -- 过渡期的 active 是我们自己拉起来的，所以要刷；但用户已接管时它不再是我们的状态
+        if state == "screenSaver" or state == "suspended"
+            or (self.wifi_wake_deadline and not self.user_took_over) then
             self:_showFrame("full")
         else
             logger.info("Dashboard: image updated while active, skip redraw")
