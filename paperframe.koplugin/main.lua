@@ -59,7 +59,7 @@ local K_REMOTE_VERSION = "paperframe_remote_schedule_version" -- 同上，旧字
 local K_LEGACY_WAKE = "paperframe_wake_minutes"  -- 旧字段，仅用于一次性迁移
 local K_ENABLED = "paperframe_enabled"           -- 到点自动更新开关，与 NAS 的 enabled 同步
 local HEARTBEAT_SEC = 6 * 3600                   -- 暂停期心跳：只问一次状态，不拉图
-local PLUGIN_VERSION = "0.2.5"                   -- 必须与 _meta.lua 的 version 一致（门禁会校验）
+local PLUGIN_VERSION = "0.2.6"                   -- 必须与 _meta.lua 的 version 一致（门禁会校验）
 
 local Dashboard = WidgetContainer:extend{
     name = "paperframe",
