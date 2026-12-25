@@ -59,7 +59,31 @@ local K_REMOTE_VERSION = "paperframe_remote_schedule_version" -- 同上，旧字
 local K_LEGACY_WAKE = "paperframe_wake_minutes"  -- 旧字段，仅用于一次性迁移
 local K_ENABLED = "paperframe_enabled"           -- 到点自动更新开关，与 NAS 的 enabled 同步
 local HEARTBEAT_SEC = 6 * 3600                   -- 暂停期心跳：只问一次状态，不拉图
-local PLUGIN_VERSION = "0.2.6"                   -- 必须与 _meta.lua 的 version 一致（门禁会校验）
+local PLUGIN_VERSION = "0.2.7"                   -- 必须与 _meta.lua 的 version 一致（门禁会校验）
+
+-- 插件自更新：设备只问 NAS「你这儿是哪一版」，拿到新版就逐文件覆盖下面这两个文件。
+-- 不直连 GitHub——Kindle 没有 VPN，国内到 GitHub 基本不可用，只会把唤醒拖成超时。
+local PLUGIN_DIR = (function()
+    local info = debug.getinfo(1, "S") or {}
+    return ((info.source or ""):match("^@(.+)/[^/]+$")) or ""
+end)()
+local K_PLUGIN_LATEST = "paperframe_plugin_latest"   -- NAS 上插件的最新版本号（随 /schedule 下发）
+local K_UPDATE_DIR = "paperframe_plugin_update_dir"  -- 仅自测/特殊部署用：覆盖插件目录
+
+-- 版本号按数字段比，不按字符串比：0.2.10 必须大于 0.2.9
+local function compareVersion(a, b)
+    local function parts(v)
+        local out = {}
+        for n in tostring(v):gmatch("%d+") do out[#out + 1] = tonumber(n) end
+        return out
+    end
+    local x, y = parts(a), parts(b)
+    for i = 1, 3 do
+        local xi, yi = x[i] or 0, y[i] or 0
+        if xi ~= yi then return xi < yi and -1 or 1 end
+    end
+    return 0
+end
 
 local Dashboard = WidgetContainer:extend{
     name = "paperframe",
@@ -104,6 +128,12 @@ function Dashboard:_dailyTimes()
     return list
 end
 function Dashboard:_version() return tonumber(self:_get(K_VERSION, 0)) or 0 end
+function Dashboard:_latestPluginVersion() return tostring(self:_get(K_PLUGIN_LATEST, "")) end
+function Dashboard:_pluginDir()
+    local dir = tostring(self:_get(K_UPDATE_DIR, ""))
+    if dir ~= "" then return dir end
+    return PLUGIN_DIR
+end
 -- 到点自动更新是否开启：默认开；NAS 明确下发 false 时才进入「暂停 + 低频心跳」。
 function Dashboard:_enabled() return G_reader_settings:readSetting(K_ENABLED) ~= false end
 
@@ -197,6 +227,9 @@ function Dashboard:_applySchedule(s)
         G_reader_settings:saveSetting(K_VERSION, ver)
         G_reader_settings:saveSetting(K_REMOTE_VERSION, ver)
     end
+    -- NAS 上插件是哪一版：/schedule 顺带下发，菜单据此显示「有新版本」
+    local pv = tostring(s.plugin_version or "")
+    if pv:match("^%d+%.%d+%.%d+$") then G_reader_settings:saveSetting(K_PLUGIN_LATEST, pv) end
     if type(s.enabled) == "boolean" then
         G_reader_settings:saveSetting(K_ENABLED, s.enabled)
     else
@@ -1103,6 +1136,7 @@ function Dashboard:_showGuide()
 · 提示连接失败：确认服务端已开机、两端在同一局域网、IP 和端口没写错。
 · 一直没新图：画报是在服务端生成的，先去管理页点「立即出报」。设备只显示已生成的画报。
 · 管理页改了节奏但设备还没变：点一下「测试连接」或「立即刷新画报」即可立刻对齐。
+· 想更新插件：NAS 上换了新版插件包后，菜单里会直接写「插件更新：vX 可用」，点一下就从 NAS 拉下来，重启 KOReader 生效——不用再连电脑拷文件。
 ]])
     UIManager:show(TextViewer:new{
         title = _("纸间画报 · 使用说明"),
@@ -1119,6 +1153,118 @@ function Dashboard:_testConnection()
         self:_toast(_("连接成功"))
     else
         self:_toast(_("连接失败，请检查 IP 与端口"))
+    end
+end
+
+-- ---------- 插件自更新 ----------
+
+-- 有没有可更新的版本：有就返回 NAS 上的版本号，没有返回 nil
+function Dashboard:_updateAvailable()
+    local latest = self:_latestPluginVersion()
+    if not latest:match("^%d+%.%d+%.%d+$") then return nil end
+    if compareVersion(latest, PLUGIN_VERSION) <= 0 then return nil end
+    return latest
+end
+
+-- 从 NAS 取更新包内容并逐项核对：文件长度要对、版本号要真的写进文件里。
+-- 任何一项对不上就整包作废——宁可这次不更新，也不能拿半截文件覆盖正在跑的插件。
+function Dashboard:_fetchUpdate(version)
+    local base = self:_baseUrl()
+    if not base then return nil, _("请先设置 NAS 地址（见「使用说明」）") end
+    if not json then return nil, _("当前环境不支持更新") end
+    local body = self:_fetchText(base .. "/plugin/latest")
+    if not body then return nil, _("连不上 NAS") end
+    local ok, release = pcall(function() return json.decode(body) end)
+    if not ok or type(release) ~= "table" or tostring(release.version) ~= version then
+        return nil, _("NAS 上的版本已变化，请重试")
+    end
+    local meta = release.files or {}
+    local files = {}
+    for idx, name in ipairs({ "main.lua", "_meta.lua" }) do
+        local info = meta[name]
+        if type(info) ~= "table" then return nil, _("更新包缺少文件") end
+        local text = self:_fetchText(base .. "/plugin/file?name=" .. name)
+        if not text then return nil, _("下载更新失败") end
+        if tonumber(info.size) ~= #text then return nil, _("下载到的文件不完整") end
+        files[name] = text
+    end
+    -- 长度对但内容是上一版（NAS 上那份包本身是旧的）时也不能装
+    if not files["main.lua"]:find('PLUGIN_VERSION = "' .. version .. '"', 1, true) then
+        return nil, _("下载到的不是目标版本")
+    end
+    if not files["_meta.lua"]:find('version = "' .. version .. '"', 1, true) then
+        return nil, _("下载到的不是目标版本")
+    end
+    return files
+end
+
+function Dashboard:_installUpdate(version)
+    local files, err = self:_fetchUpdate(version)
+    if not files then
+        self:_toast(err or _("更新失败"))
+        return
+    end
+    local dir = self:_pluginDir()
+    if dir == "" then self:_toast(_("找不到插件目录")); return end
+    -- 先留一份原文，写坏了能滚回去：装了一半的插件会让设备再也拉不到图
+    local backup = {}
+    for idx, name in ipairs({ "main.lua", "_meta.lua" }) do
+        local f = io.open(dir .. "/" .. name, "rb")
+        if f then backup[name] = f:read("*a"); f:close() end
+    end
+    local ok = true
+    for idx, name in ipairs({ "main.lua", "_meta.lua" }) do
+        local f = io.open(dir .. "/" .. name, "wb")
+        if not f then ok = false; break end
+        local written = f:write(files[name])
+        f:close()
+        if not written then ok = false; break end
+    end
+    if not ok then
+        for idx, name in ipairs({ "main.lua", "_meta.lua" }) do
+            if backup[name] then
+                local f = io.open(dir .. "/" .. name, "wb")
+                if f then f:write(backup[name]); f:close() end
+            end
+        end
+        self:_toast(_("写入失败，已回滚到 v") .. PLUGIN_VERSION)
+        return
+    end
+    -- 重启后新版自己会从 /schedule 重新取版本号，这里先清掉，免得旧菜单继续提示
+    G_reader_settings:saveSetting(K_PLUGIN_LATEST, "")
+    G_reader_settings:flush()
+    logger.info("Dashboard: plugin updated to", version)
+    local ok_box, ConfirmBox = pcall(require, "ui/widget/confirmbox")
+    if ok_box and ConfirmBox then
+        UIManager:show(ConfirmBox:new{
+            text = string.format(_("已更新到 v%s，重启 KOReader 后生效。现在重启？"), version),
+            ok_text = _("重启"),
+            ok_callback = function()
+                if not pcall(function() UIManager:restartKOReader() end) then
+                    UIManager:show(InfoMessage:new{ text = _("请手动重启 KOReader") })
+                end
+            end,
+        })
+    else
+        self:_toast(string.format(_("已更新到 v%s，请重启 KOReader"), version))
+    end
+end
+
+function Dashboard:_checkPluginUpdate()
+    local latest = self:_updateAvailable()
+    if not latest then
+        self:_toast(_("已是最新版本 v") .. PLUGIN_VERSION)
+        return
+    end
+    local ok_box, ConfirmBox = pcall(require, "ui/widget/confirmbox")
+    if ok_box and ConfirmBox then
+        UIManager:show(ConfirmBox:new{
+            text = string.format(_("从 NAS 更新到 v%s？（当前 v%s）\n更新后需重启 KOReader 才生效。"), latest, PLUGIN_VERSION),
+            ok_text = _("更新"),
+            ok_callback = function() self:_installUpdate(latest) end,
+        })
+    else
+        self:_installUpdate(latest)
     end
 end
 
@@ -1171,6 +1317,15 @@ function Dashboard:addToMainMenu(menu_items)
             { text = _("立即刷新画报"), callback = function() self:_fetchPaper() end },
             { text = _("刷新看板"), callback = function() self:_refreshScreensaver() end },
             { text = _("使用说明"), callback = function() self:_showGuide() end },
+            {
+                text_func = function()
+                    local latest = self:_updateAvailable()
+                    if latest then return string.format(_("插件更新：v%s 可用，点此更新"), latest) end
+                    return _("插件更新：已是最新 v") .. PLUGIN_VERSION
+                end,
+                keep_menu_open = true,
+                callback = function() self:_checkPluginUpdate() end,
+            },
             -- 版本行放最后，点一下不会有任何动作，只是让版本号随手可查
             { text = _("插件版本：v") .. PLUGIN_VERSION, keep_menu_open = true, callback = function() end },
         },
