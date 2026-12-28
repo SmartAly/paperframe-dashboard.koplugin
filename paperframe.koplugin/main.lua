@@ -59,7 +59,7 @@ local K_REMOTE_VERSION = "paperframe_remote_schedule_version" -- 同上，旧字
 local K_LEGACY_WAKE = "paperframe_wake_minutes"  -- 旧字段，仅用于一次性迁移
 local K_ENABLED = "paperframe_enabled"           -- 到点自动更新开关，与 NAS 的 enabled 同步
 local HEARTBEAT_SEC = 6 * 3600                   -- 暂停期心跳：只问一次状态，不拉图
-local PLUGIN_VERSION = "0.2.7"                   -- 必须与 _meta.lua 的 version 一致（门禁会校验）
+local PLUGIN_VERSION = "0.2.9"                   -- 必须与 _meta.lua 的 version 一致（门禁会校验）
 
 -- 插件自更新：设备只问 NAS「你这儿是哪一版」，拿到新版就逐文件覆盖下面这两个文件。
 -- 不直连 GitHub——Kindle 没有 VPN，国内到 GitHub 基本不可用，只会把唤醒拖成超时。
@@ -93,6 +93,8 @@ local Dashboard = WidgetContainer:extend{
     -- 用户已接管设备（手动唤醒后点掉画报 / 比闹钟早醒）。置真后这轮收尾只清状态，
     -- 绝不 toggleSuspend，也不再把画报顶回栈顶盖住阅读界面。
     user_took_over = false,
+    -- 上一次成功问过 NAS（md5 拿到了）的时刻：阅读中静默预取按它判断「够一个间隔了没有」。
+    last_fetch_at = 0,
 }
 
 -- ---------- 配置读写 ----------
@@ -179,6 +181,34 @@ function Dashboard:_batteryQuery()
         return "?battery=" .. tostring(math.floor(level + 0.5))
     end
     return ""
+end
+
+-- ---------- 跨平台电源状态 ----------
+-- Kindle 的 KindlePowerD 独有 getPowerdState / toggleSuspend / checkUnexpectedWakeup /
+-- readyToSuspend；Kobo、Android、PocketBook 等平台没有这些方法。直接调用的话，非 Kindle
+-- 设备一拉图就抛 "attempt to call a nil value"，连 10 秒轮询都会停摆。
+-- 这里统一做能力探测：Kindle 走原方法，其余平台退回 KOReader 通用的 Device.screen_saver_mode
+-- （frontend/ui/screensaver.lua 进屏保时置真、退出时置假，各平台一致）。
+local function has_method(obj, name)
+    return obj ~= nil and type(obj[name]) == "function"
+end
+
+-- 归一化电源状态，返回值与 Kindle 的 getPowerdState 同义：
+-- "screenSaver"（屏保/休眠，可以整屏刷新）或 "active"（用户正在使用，不许打扰）
+function Dashboard:_powerState()
+    local powerd = Device:getPowerDevice()
+    if has_method(powerd, "getPowerdState") then
+        local ok, state = pcall(powerd.getPowerdState, powerd)
+        if ok and state then return state end
+    end
+    if Device.screen_saver_mode then return "screenSaver" end
+    return "active"
+end
+
+-- 只有 Kindle 能在屏保态与 active 之间切换；其他平台返回 false，
+-- 由 KOReader 自己的自动休眠逻辑负责进出屏保。
+function Dashboard:_canToggleSuspend()
+    return has_method(Device:getPowerDevice(), "toggleSuspend")
 end
 
 function Dashboard:_toast(text)
@@ -488,8 +518,7 @@ end
 -- 回屏保时不碰 screen_saver_mode、也不关屏保 widget，Kindle:intoScreenSaver 见
 -- screen_saver_mode 为真就会跳过 Screensaver:setup/show，因此不会再有多余闪烁。
 function Dashboard:_finishPaperFetch(updated)
-    local powerd = Device:getPowerDevice()
-    local state = powerd and powerd:getPowerdState()
+    local state = self:_powerState()
     -- 唤醒过渡（wifi_stage/wifi_wake_deadline 非空）时设备可能正处于我们临时拉起的
     -- active 态，这时屏幕仍是画报、不是用户在阅读，必须刷；阅读态手动刷新才不弹画报。
     local wake_transition = self.wifi_stage ~= nil or self.wifi_wake_deadline ~= nil
@@ -527,6 +556,8 @@ function Dashboard:_fetchPaper(silent)
         return
     end
     md5 = md5:gsub("%s+", "")
+    -- 问到 NAS 了就算一次拉图（哪怕哈希没变）：阅读中预取的间隔从这里起算
+    self.last_fetch_at = os.time()
 
     local old = ""
     local f = io.open(MD5FILE, "r")
@@ -624,7 +655,8 @@ local function installScreenTrace()
         local orig_toggle = powerd.toggleSuspend
         powerd.toggleSuspend = function(self, ...)
             if trace_on then
-                logger.info("[TRACE] powerd:toggleSuspend from " .. tostring(self:getPowerdState()), where())
+                local state = has_method(self, "getPowerdState") and self:getPowerdState() or tostring(Device.screen_saver_mode)
+                logger.info("[TRACE] powerd:toggleSuspend from " .. tostring(state), where())
             end
             return orig_toggle(self, ...)
         end
@@ -695,31 +727,39 @@ function Dashboard:init()
             end)
         end
         local powerd = Device:getPowerDevice()
-        local original_check = powerd.checkUnexpectedWakeup
-        powerd.checkUnexpectedWakeup = function(device_powerd)
-            local state = device_powerd:getPowerdState()
-            local queue = self.wakeup._task_queue
-            local task = queue and queue[1]
-            local now = os.time()
-            if (state == "screenSaver" or state == "suspended")
-                and task and task.callback == self.wake_callback
-                and task.epoch > now and task.epoch - now <= 90 then
-                logger.info("Dashboard: handling early RTC wake", task.epoch - now)
-                self.wake_callback()
-                -- 比闹钟早醒只可能是用户自己按了电源键/翻盖：这轮拉完图不许把设备关回去，
-                -- 否则用户刚唤醒就被插件踢回锁屏（checkUnexpectedWakeup 之后才会进 active）
-                self.user_took_over = true
-                self.wakeup:removeTasks(nil, self.wake_callback)
-                return
+        -- 这两个钩子只有 Kindle 的 KindlePowerD 有。Kobo 等平台虽然也有 wakeup_mgr，
+        -- 但 powerd 上没有这两个方法：硬改写会把原方法变成 nil，闹钟回调里一调就崩。
+        -- 没有钩子时 WakeupMgr 自己会在到点时调用 wake_callback（Kobo:checkUnexpectedWakeup
+        -- → wakeupAction），定时唤醒照常可用，只是少了「提前 90 秒醒」的补救。
+        if has_method(powerd, "checkUnexpectedWakeup") and has_method(powerd, "readyToSuspend") then
+            local original_check = powerd.checkUnexpectedWakeup
+            powerd.checkUnexpectedWakeup = function(device_powerd)
+                local state = self:_powerState()
+                local queue = self.wakeup._task_queue
+                local task = queue and queue[1]
+                local now = os.time()
+                if (state == "screenSaver" or state == "suspended")
+                    and task and task.callback == self.wake_callback
+                    and task.epoch > now and task.epoch - now <= 90 then
+                    logger.info("Dashboard: handling early RTC wake", task.epoch - now)
+                    self.wake_callback()
+                    -- 比闹钟早醒只可能是用户自己按了电源键/翻盖：这轮拉完图不许把设备关回去，
+                    -- 否则用户刚唤醒就被插件踢回锁屏（checkUnexpectedWakeup 之后才会进 active）
+                    self.user_took_over = true
+                    self.wakeup:removeTasks(nil, self.wake_callback)
+                    return
+                end
+                return original_check(device_powerd)
             end
-            return original_check(device_powerd)
-        end
-        local original_ready = powerd.readyToSuspend
-        powerd.readyToSuspend = function(device_powerd, delay)
-            if self.wake_target and self.wake_target <= os.time() then
-                self:_scheduleWake(true)
+            local original_ready = powerd.readyToSuspend
+            powerd.readyToSuspend = function(device_powerd, delay)
+                if self.wake_target and self.wake_target <= os.time() then
+                    self:_scheduleWake(true)
+                end
+                return original_ready(device_powerd, delay)
             end
-            return original_ready(device_powerd, delay)
+        else
+            logger.info("Dashboard: powerd hooks unavailable, rely on WakeupMgr wakeupAction")
         end
         self:_scheduleWake()
     else
@@ -873,11 +913,17 @@ function Dashboard:_pollWifiReady(on_ready)
         -- （KOReader 屏保或插件画面层），resume 不会重绘，所以不需要任何遮罩刷新。
         self.wifi_stage = "active"
         self.wifi_wake_deadline = os.time() + WIFI_ACTIVE_LIMIT
-        -- 切 active 会让 KOReader resume 并重绘 ReaderUI：先把画面层顶到栈顶（零刷新），
-        -- 这样首页、标题栏、状态栏都被挡住，屏幕上一直是旧画报，直到新图到达才全刷一次。
-        self:_pinFrame()
-        logger.info("Dashboard: fallback to active for Wi-Fi")
-        powerd:toggleSuspend()
+        if self:_canToggleSuspend() then
+            -- 切 active 会让 KOReader resume 并重绘 ReaderUI：先把画面层顶到栈顶（零刷新），
+            -- 这样首页、标题栏、状态栏都被挡住，屏幕上一直是旧画报，直到新图到达才全刷一次。
+            self:_pinFrame()
+            logger.info("Dashboard: fallback to active for Wi-Fi")
+            powerd:toggleSuspend()
+        else
+            -- 非 Kindle 平台没有屏保/active 切换能力（也不需要：WiFi 恢复与屏保在同一进程里）。
+            -- 保持在屏保态继续重试，到总超时再兜底。
+            logger.info("Dashboard: no toggleSuspend, keep retrying Wi-Fi in screensaver")
+        end
     elseif self.wifi_stage == "active" and elapsed >= WIFI_SILENT_LIMIT + WIFI_ACTIVE_LIMIT then
         -- 彻底超时：回屏保并兜底拉一次，画面仍是当前画报
         logger.warn("Dashboard: wifi restore timed out")
@@ -906,7 +952,7 @@ function Dashboard:_finishWifiWake()
         return
     end
     local powerd = Device:getPowerDevice()
-    if powerd:getPowerdState() == "active" then
+    if self:_canToggleSuspend() and self:_powerState() == "active" then
         -- 回屏保前先收掉 KOReader 自己的屏保 widget，并把 screen_saver_mode 置真。
         -- 否则 Kindle:intoScreenSaver 会走 Screensaver:setup/show：在墨水屏上
         -- 它必然先 Screen:clear() 闪白、再从画报目录随机挑一张画上来，
@@ -917,6 +963,9 @@ function Dashboard:_finishWifiWake()
         Device.screen_saver_mode = true
         logger.info("Dashboard: leaving active -> back to screensaver")
         powerd:toggleSuspend()
+    elseif not self:_canToggleSuspend() then
+        -- 非 Kindle 平台：进出屏保交给 KOReader 自己的自动休眠，插件不强行切换
+        logger.info("Dashboard: no toggleSuspend, leave screensaver state to KOReader")
     end
 end
 
@@ -963,8 +1012,7 @@ function Dashboard:_tick()
         -- 只在屏保/休眠状态重绘：正在阅读（active）时只记录新图，不弹画报打断用户。
         -- 自己拉图写盘时已在 _finishPaperFetch 里刷过屏，并同步了 last_mtime，
         -- 所以这里只处理「外部改动了图片文件」的情况，不会重复刷同一张。
-        local powerd = Device:getPowerDevice()
-        local state = powerd and powerd:getPowerdState()
+        local state = self:_powerState()
         -- 过渡期的 active 是我们自己拉起来的，所以要刷；但用户已接管时它不再是我们的状态
         if state == "screenSaver" or state == "suspended"
             or (self.wifi_wake_deadline and not self.user_took_over) then
@@ -975,6 +1023,18 @@ function Dashboard:_tick()
         if self.wifi_wake_deadline then self:_finishWifiWake() end
     elseif self.wifi_wake_deadline and os.time() >= self.wifi_wake_deadline then
         self:_finishWifiWake()
+    end
+    -- 阅读中静默预取：用户接管后设备归用户，等他把屏锁上时屏保该显示最新一期。
+    -- 只在「这一轮是手动唤醒 + 正在阅读（active）+ WiFi 已连 + 距上次拉图够一个间隔 + 不在静默时段」时拉：
+    -- 不刷屏（_finishPaperFetch 在 active 态只写文件不画），也不碰 WiFi——断着就交给下次 RTC 唤醒。
+    if self.user_took_over and not self.fetching and self:_enabled()
+        and not self.wifi_stage and not self.wifi_wake_deadline
+        and self:_powerState() == "active" and connected and not self:_inQuiet(os.time()) then
+        local step = self:_intervalMinutes() * 60
+        if self.last_fetch_at > 0 and os.time() - self.last_fetch_at >= step then
+            logger.info("Dashboard: prefetch while reading", os.time() - self.last_fetch_at)
+            self:_fetchPaper(true)
+        end
     end
     self:_schedule()
 end
